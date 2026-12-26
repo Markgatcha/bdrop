@@ -1,9 +1,20 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0b0d11">
   <title>bdrop</title>
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem("bdrop_theme");
+        if (!t) t = window.matchMedia && matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+        document.documentElement.setAttribute("data-theme", t);
+      } catch (e) { /* keep the default */ }
+    })();
+  </script>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -12,27 +23,37 @@
       <span class="logo">bdrop</span>
       <span class="tagline">hyper-fast file drop</span>
     </div>
-    <div class="server" id="server-info">
+    <div class="top-right">
       <span class="pill" id="conn-pill">connecting…</span>
+      <button id="theme-btn" class="icon-btn" type="button" aria-label="Toggle light or dark theme" title="Toggle theme">◐</button>
     </div>
   </header>
 
   <main>
-    <section class="card" id="pair-card">
+    <section class="card hero" id="pair-card">
       <h2>Pair this device</h2>
-      <p class="muted" id="pair-hint">Enter the 6-digit PIN shown by <code>bdrop serve</code> (or open the QR link, which carries the pairing token).</p>
-      <form id="pair-form" class="row">
-        <input id="pair-input" type="text" inputmode="numeric" autocomplete="off" placeholder="123456" maxlength="64" aria-label="Pairing PIN or token">
-        <button type="submit">Pair</button>
+      <p class="muted" id="pair-hint">Enter the 6-digit PIN shown by <code>bdrop serve</code>, or open the QR link from the daemon.</p>
+      <form id="pair-form" class="row" autocomplete="off">
+        <input id="pair-input" type="text" inputmode="numeric" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" placeholder="123456" maxlength="64" aria-label="Pairing PIN or token">
+        <button type="submit" class="primary">Pair</button>
       </form>
       <p class="error" id="pair-error" hidden></p>
     </section>
 
-    <section class="card" id="upload-card" hidden>
-      <h2>Send files</h2>
-      <div id="dropzone" class="dropzone" tabindex="0">
-        <p><strong>Drop files here</strong> or <label class="link" for="file-input">choose files</label></p>
+    <section class="card" id="send-card" hidden>
+      <div class="card-head">
+        <h2>Send</h2>
+        <span class="muted" id="send-summary"></span>
+      </div>
+      <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Choose files to send">
+        <div class="dz-icon" aria-hidden="true">↑</div>
+        <p><strong>Drop files here</strong> or <span class="link">browse</span></p>
+        <p class="muted small">Chunked, hashed with BLAKE3, resumable</p>
         <input id="file-input" type="file" multiple hidden>
+      </div>
+      <div id="overall" class="overall" hidden>
+        <div class="overall-top"><span id="overall-label">Sending…</span><span id="overall-pct">0%</span></div>
+        <div class="bar"><span id="overall-bar" style="width:0%"></span></div>
       </div>
       <ul id="uploads" class="list"></ul>
     </section>
@@ -40,22 +61,35 @@
     <section class="card" id="transfers-card" hidden>
       <div class="card-head">
         <h2>Transfers</h2>
-        <button id="refresh-btn" class="ghost" type="button">Refresh</button>
+        <button id="refresh-btn" class="ghost small" type="button">Refresh</button>
       </div>
       <ul id="transfers" class="list"></ul>
       <p class="muted" id="transfers-empty">No transfers yet.</p>
     </section>
 
-    <section class="card" id="events-card" hidden>
-      <h2>Events</h2>
-      <ul id="events" class="events"></ul>
+    <section class="card" id="phone-card" hidden>
+      <div class="card-head">
+        <h2>Pair a phone</h2>
+        <button id="qr-toggle" class="ghost small" type="button">Hide QR</button>
+      </div>
+      <div id="qr-wrap">
+        <div id="qr" class="qr" aria-label="QR code for the pairing URL"></div>
+        <div class="qr-url">
+          <code id="qr-url-text"></code>
+          <button id="copy-url" class="ghost small" type="button">Copy</button>
+        </div>
+        <p class="muted small" id="qr-hint">Scan with your phone camera, or open the link on the phone. The link carries the pairing token, so treat it like a password.</p>
+      </div>
     </section>
+
+    <details class="card" id="events-card" hidden>
+      <summary>Activity</summary>
+      <ul id="events" class="events"></ul>
+    </details>
   </main>
 
-  <footer class="foot">
-    <span id="foot-info">bdrop</span>
-  </footer>
-
+  <footer class="foot"><span id="foot-info">bdrop</span></footer>
+  <noscript><p class="noscript">bdrop's web UI needs JavaScript.</p></noscript>
   <script src="/app.js"></script>
 </body>
 </html>
