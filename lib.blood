@@ -1,0 +1,47 @@
+namespace bdrop
+
+// bdrop public API facade: version, error type, wall clock and the high-level
+// entry points each seam builds on.
+//
+// - `protocol.blood` — wire types and validation (the shared contract).
+// - `chunk.blood` — chunking, BLAKE3 Merkle tree, verification, dedup.
+// - `transfer.blood` — sender/receiver state machines, resume.
+// - `transport.blood` — HTTP app layer, JSON API, events.
+// - `compress.blood` — zstd / JPEG XL hooks (S3).
+// - `discovery.blood` — mDNS/DNS-SD and QR payload (S4).
+// - `pairing.blood` — pairing PIN/token and TLS fingerprint (S4).
+// - `store.blood` — history and resume state (S6).
+// - `main.blood` — CLI entry (serve/send/receive/discover/info).
+
+pub const VERSION: str = "0.1.0"
+
+/// A one-line error description.
+pub struct Error {
+    pub message: str,
+}
+
+pub fn Error.format(e: Error) -> str {
+    e.message.clone()
+}
+
+/// Wall clock in milliseconds since the Unix epoch.
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.time.wall_ns().to_u64() / 1_000_000
+}
+
+/// Builds the manifest for `data` as `name` (4 MiB chunks, BLAKE3 per chunk,
+/// BLAKE3 Merkle root over the chunk hashes, BLAKE3 over the whole file).
+pub fn manifest_for_bytes(name: str, data: [u8], sender: str, created_ms: u64) -> Manifest {
+    build_manifest(name, data, sender, created_ms)
+}
+
+/// Sends one file to a bdrop daemon at `url` (for example
+/// `http://127.0.0.1:7717`) using the pairing `token`.
+pub fn send_file_to(url: str, token: str, sender: str, path: str, name: str) -> SendResult needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    send_file(SendOptions { url: url.clone(), token: token.clone(), sender: sender.clone() }, path, name)
+}
+
+/// Runs the bdrop daemon with `cfg` until the process is stopped.
+pub fn serve(move cfg: ServerConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    serve_http(move cfg)
+}

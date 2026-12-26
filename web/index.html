@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>bdrop</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="logo">bdrop</span>
+      <span class="tagline">hyper-fast file drop</span>
+    </div>
+    <div class="server" id="server-info">
+      <span class="pill" id="conn-pill">connecting…</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="card" id="pair-card">
+      <h2>Pair this device</h2>
+      <p class="muted" id="pair-hint">Enter the 6-digit PIN shown by <code>bdrop serve</code> (or open the QR link, which carries the pairing token).</p>
+      <form id="pair-form" class="row">
+        <input id="pair-input" type="text" inputmode="numeric" autocomplete="off" placeholder="123456" maxlength="64" aria-label="Pairing PIN or token">
+        <button type="submit">Pair</button>
+      </form>
+      <p class="error" id="pair-error" hidden></p>
+    </section>
+
+    <section class="card" id="upload-card" hidden>
+      <h2>Send files</h2>
+      <div id="dropzone" class="dropzone" tabindex="0">
+        <p><strong>Drop files here</strong> or <label class="link" for="file-input">choose files</label></p>
+        <input id="file-input" type="file" multiple hidden>
+      </div>
+      <ul id="uploads" class="list"></ul>
+    </section>
+
+    <section class="card" id="transfers-card" hidden>
+      <div class="card-head">
+        <h2>Transfers</h2>
+        <button id="refresh-btn" class="ghost" type="button">Refresh</button>
+      </div>
+      <ul id="transfers" class="list"></ul>
+      <p class="muted" id="transfers-empty">No transfers yet.</p>
+    </section>
+
+    <section class="card" id="events-card" hidden>
+      <h2>Events</h2>
+      <ul id="events" class="events"></ul>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <span id="foot-info">bdrop</span>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>

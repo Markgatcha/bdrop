@@ -1,0 +1,118 @@
+namespace bdrop
+
+// Pairing seam (S4): TLS certificate/fingerprint and pairing token/PIN.
+//
+// The skeleton generates and persists the pairing PIN (6 digits, shown on the
+// daemon console and by `bdrop info`) and the QR token (32 hex chars, embedded
+// in the QR URL) under `<state_dir>/pairing.json`. Uploads must present either
+// one as `Authorization: Bearer <token>`. TLS 1.3 with a self-signed cert and
+// fingerprint is wired in S1 and will add `fingerprint` to the same file.
+
+@derive(std.Json)
+pub struct Pairing {
+    pub pin: str,
+    pub token: str,
+    pub created_ms: u64,
+}
+
+/// Path of the persisted pairing record under `state_dir`.
+pub fn pairing_path(state_dir: str) -> str {
+    std.path.join(state_dir, "pairing.json")
+}
+
+/// Whether `p` has a well-formed PIN and QR token.
+pub fn valid_pairing(p: Pairing) -> bool {
+    if p.pin.len() != PIN_LEN {
+        return false
+    }
+    for i in 0..p.pin.len() {
+        let b: u8 = p.pin.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    is_hex(p.token, PAIR_TOKEN_LEN)
+}
+
+fn digits_from(bytes: [u8], n: u64) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < n && i < bytes.len {
+        let d: u8 = bytes[i] % 10u8
+        std.text.push_byte(mut out, '0' + d)
+        i += 1
+    }
+    out
+}
+
+/// Fresh random pairing PIN and QR token, or `None` when the OS entropy
+/// source fails.
+pub fn generate_pairing(now_ms: u64) -> Option<Pairing> needs { std.sys.Random } {
+    let pin_bytes: Vec<u8> = std.sys.Random.bytes(PIN_LEN) catch { std.os.Errno { .. } => return .None }
+    let tok_bytes: Vec<u8> = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return .None }
+    .Some(Pairing { pin: digits_from(pin_bytes, PIN_LEN), token: hex_encode(tok_bytes), created_ms: now_ms })
+}
+
+/// Reads `<state_dir>/pairing.json` when it exists and is valid.
+pub fn load_pairing(state_dir: str) -> Option<Pairing> needs { std.sys.Fs } {
+    let path = pairing_path(state_dir)
+    let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+    if text_opt is .None {
+        return .None
+    }
+    let text: str = text_opt ?? return .None
+    let parsed: Option<Pairing> = try { .Some(std.json.decode<Pairing>(text)?) } catch { std.json.Bad { .. } => .None }
+    if parsed is .None {
+        return .None
+    }
+    let p: Pairing = parsed ?? return .None
+    if !valid_pairing(p) {
+        return .None
+    }
+    .Some(p)
+}
+
+/// Loads the pairing record from `state_dir`, generating and persisting a new
+/// one on first run (or when the stored record is missing or malformed).
+pub fn load_or_create_pairing(state_dir: str, now_ms: u64) -> Option<Pairing> needs { std.sys.Fs, std.sys.Random } {
+    let existing = load_pairing(state_dir)
+    if existing is .Some(p) {
+        return .Some(p)
+    }
+    let fresh = generate_pairing(now_ms)
+    if fresh is .None {
+        return .None
+    }
+    let p: Pairing = fresh ?? return .None
+    let json = std.json.encode(p)
+    std.sys.Fs.write_atomic(pairing_path(state_dir), json) catch { std.sys.IoError { .. } => return .None }
+    .Some(p)
+}
+
+/// Constant-time string equality (length leak only).
+pub fn ct_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0
+    let i: u64 = 0
+    while i < a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+        i += 1
+    }
+    diff == 0
+}
+
+/// Whether `presented` is the pairing PIN or the QR token.
+pub fn check_pairing_token(p: Pairing, presented: str) -> bool {
+    if presented.is_empty() {
+        return false
+    }
+    if ct_eq(p.token, presented) {
+        return true
+    }
+    if ct_eq(p.pin, presented) {
+        return true
+    }
+    false
+}

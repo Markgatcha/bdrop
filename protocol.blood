@@ -1,0 +1,563 @@
+namespace bdrop
+
+// Wire protocol version. Bumped on any breaking change to the JSON shapes or
+// endpoint semantics in docs/PROTOCOL.md.
+pub const PROTOCOL_VERSION: u64 = 1
+
+/// Default TCP port of the bdrop daemon.
+pub const DEFAULT_PORT: u16 = 7717
+
+/// Transfer chunk size: 4 MiB. Every chunk except the last is exactly this long.
+pub const CHUNK_SIZE: u64 = 4 * 1024 * 1024
+
+/// BLAKE3 digest length in bytes (256 bits).
+pub const HASH_BYTES: u64 = 32
+
+/// Length of a lowercase hex BLAKE3 digest.
+pub const HASH_HEX_LEN: u64 = 64
+
+/// Length of a transfer id: 16 lowercase hex chars (64 random bits).
+pub const TRANSFER_ID_LEN: u64 = 16
+
+/// Length of a per-session download token: 32 lowercase hex chars (128 bits).
+pub const DOWNLOAD_TOKEN_LEN: u64 = 32
+
+/// Length of the pairing PIN in decimal digits.
+pub const PIN_LEN: u64 = 6
+
+/// Length of the QR pairing token: 32 lowercase hex chars (128 bits).
+pub const PAIR_TOKEN_LEN: u64 = 32
+
+/// Largest file the v0.1.0 skeleton accepts: 4 TiB = 1,048,576 chunks of 4 MiB.
+pub const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024 * 1024
+
+/// Largest number of chunks a manifest may declare.
+pub const MAX_CHUNKS: u64 = MAX_FILE_BYTES / CHUNK_SIZE
+
+/// Transfer states: `pending` -> `accepted` -> `receiving` -> `complete`,
+/// with `rejected` and `failed` as terminal side exits.
+pub const STATUS_PENDING: str = "pending"
+pub const STATUS_ACCEPTED: str = "accepted"
+pub const STATUS_RECEIVING: str = "receiving"
+pub const STATUS_COMPLETE: str = "complete"
+pub const STATUS_REJECTED: str = "rejected"
+pub const STATUS_FAILED: str = "failed"
+
+/// Compression modes carried in `Manifest.compression`.
+pub const COMP_NONE: str = "none"
+pub const COMP_ZSTD: str = "zstd"
+pub const COMP_JXL: str = "jxl"
+
+/// Error codes carried in `ErrorBody.error` and documented in docs/PROTOCOL.md.
+pub const ERR_BAD_REQUEST: str = "bad_request"
+pub const ERR_MALFORMED_PAYLOAD: str = "malformed_payload"
+pub const ERR_UNSUPPORTED_PROTOCOL: str = "unsupported_protocol"
+pub const ERR_UNAUTHORIZED: str = "unauthorized"
+pub const ERR_FORBIDDEN: str = "forbidden"
+pub const ERR_NOT_FOUND: str = "not_found"
+pub const ERR_METHOD_NOT_ALLOWED: str = "method_not_allowed"
+pub const ERR_INVALID_NAME: str = "invalid_name"
+pub const ERR_INVALID_MANIFEST: str = "invalid_manifest"
+pub const ERR_MANIFEST_MISMATCH: str = "manifest_mismatch"
+pub const ERR_UNSUPPORTED_COMPRESSION: str = "unsupported_compression"
+pub const ERR_CHUNK_OUT_OF_RANGE: str = "chunk_out_of_range"
+pub const ERR_CHUNK_SIZE_MISMATCH: str = "chunk_size_mismatch"
+pub const ERR_CHUNK_HASH_MISMATCH: str = "chunk_hash_mismatch"
+pub const ERR_FILE_HASH_MISMATCH: str = "file_hash_mismatch"
+pub const ERR_TRANSFER_NOT_ACCEPTED: str = "transfer_not_accepted"
+pub const ERR_TRANSFER_COMPLETE: str = "transfer_complete"
+pub const ERR_TRANSFER_REJECTED: str = "transfer_rejected"
+pub const ERR_TRANSFER_FAILED: str = "transfer_failed"
+pub const ERR_TRANSFER_NOT_COMPLETE: str = "transfer_not_complete"
+pub const ERR_CONFLICT: str = "conflict"
+pub const ERR_INTERNAL: str = "internal"
+
+/// The manifest of one file: identity, size, chunk layout and the BLAKE3
+/// Merkle tree used for resume and verification.
+///
+/// - `hash` is the BLAKE3 digest of the whole file (identical to `b3sum`).
+/// - `chunk_hashes[i]` is the BLAKE3 digest of chunk `i` (the Merkle leaves).
+/// - `tree_root` is the BLAKE3 digest of the concatenated raw 32-byte chunk
+///   hashes (the Merkle root over the leaves; BLAKE3 of the empty string when
+///   `chunks == 0`).
+/// - `compression` is `"none"` in the v0.1.0 skeleton; `"zstd"` and `"jxl"`
+///   are reserved for S3 and always describe the *original* bytes via `hash`
+///   and `original_size`.
+@derive(std.Json)
+pub struct Manifest {
+    pub protocol: u64,
+    pub name: str,
+    pub size: u64,
+    pub mime: str,
+    pub chunk_size: u64,
+    pub chunks: u64,
+    pub hash: str,
+    pub tree_root: str,
+    pub chunk_hashes: Vec<str>,
+    pub compression: str,
+    pub original_size: u64,
+    pub sender: str,
+    pub created_ms: u64,
+}
+
+/// `POST /api/offer` request body. The pairing token travels in the
+/// `Authorization: Bearer <token>` header, never in the body.
+@derive(std.Json)
+pub struct Offer {
+    pub protocol: u64,
+    pub manifest: Manifest,
+}
+
+/// `POST /api/offer` response: the transfer id to upload to, the chunks the
+/// server already holds (resume), and the per-session download token.
+@derive(std.Json)
+pub struct OfferResponse {
+    pub protocol: u64,
+    pub id: str,
+    pub status: str,
+    pub dedup: bool,
+    pub received_chunks: Vec<u64>,
+    pub missing_chunks: Vec<u64>,
+    pub upload_url: str,
+    pub download_url: str,
+    pub download_token: str,
+}
+
+/// `POST /api/upload/{id}` response for one accepted chunk.
+@derive(std.Json)
+pub struct ChunkAck {
+    pub protocol: u64,
+    pub id: str,
+    pub chunk: u64,
+    pub size: u64,
+    pub hash: str,
+    pub duplicate: bool,
+    pub received: u64,
+    pub chunks: u64,
+    pub complete: bool,
+    pub status: str,
+}
+
+/// One transfer as reported by `GET /api/transfers`, `GET /api/transfers/{id}`,
+/// `POST /api/accept/{id}` and `POST /api/reject/{id}`.
+@derive(std.Json)
+pub struct TransferInfo {
+    pub protocol: u64,
+    pub id: str,
+    pub name: str,
+    pub size: u64,
+    pub mime: str,
+    pub hash: str,
+    pub chunk_size: u64,
+    pub chunks: u64,
+    pub received_chunks: Vec<u64>,
+    pub missing_chunks: Vec<u64>,
+    pub received_bytes: u64,
+    pub status: str,
+    pub direction: str,
+    pub sender: str,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    pub completed_ms: u64,
+    pub path: str,
+    pub download_token: str,
+    pub error: str,
+}
+
+/// `GET /api/transfers` response.
+@derive(std.Json)
+pub struct TransferListResponse {
+    pub protocol: u64,
+    pub transfers: Vec<TransferInfo>,
+}
+
+/// `GET /api/info` response: everything a client needs before pairing.
+@derive(std.Json)
+pub struct InfoResponse {
+    pub protocol: u64,
+    pub name: str,
+    pub version: str,
+    pub device: str,
+    pub port: u64,
+    pub chunk_size: u64,
+    pub pairing_required: bool,
+    pub pin_length: u64,
+    pub tls: bool,
+    pub fingerprint: str,
+    pub receive_dir: str,
+    pub auto_accept: bool,
+    pub started_ms: u64,
+    pub transfers: u64,
+}
+
+/// Error body returned with every non-2xx JSON response.
+@derive(std.Json)
+pub struct ErrorBody {
+    pub protocol: u64,
+    pub error: str,
+    pub message: str,
+    pub status: u64,
+}
+
+/// One progress event. `GET /api/events?since=<seq>` returns the events with
+/// `seq > since` in order; the same objects are what S1's SSE/WebSocket stream
+/// carries.
+@derive(std.Json)
+pub struct Event {
+    pub seq: u64,
+    pub kind: str,
+    pub id: str,
+    pub ts_ms: u64,
+    pub name: str,
+    pub size: u64,
+    pub hash: str,
+    pub chunks: u64,
+    pub received_chunks: u64,
+    pub received_bytes: u64,
+    pub status: str,
+    pub message: str,
+}
+
+/// `GET /api/events` response.
+@derive(std.Json)
+pub struct EventsResponse {
+    pub protocol: u64,
+    pub events: Vec<Event>,
+    pub next: u64,
+    pub latest: u64,
+}
+
+/// A manifest validation failure: machine code plus a one-line message.
+pub struct ValidationError {
+    pub code: str,
+    pub message: str,
+}
+
+/// Lowercase hex encoding of `bytes`.
+pub fn hex_encode(bytes: [u8]) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    for i in 0..bytes.len {
+        let b: u8 = bytes[i]
+        std.text.push_byte(mut out, digits.byte((b >> 4).to_u64()))
+        std.text.push_byte(mut out, digits.byte((b & 15u8).to_u64()))
+    }
+    out
+}
+
+/// Value of one lowercase hex digit, or `None` for any other byte.
+pub fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0')
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some(b - 'a' + 10u8)
+    }
+    .None
+}
+
+/// Decodes lowercase hex into bytes; `None` on odd length or any non-hex byte.
+pub fn hex_decode(s: str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return .None
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let hi: Option<u8> = hex_val(s.byte(i))
+        let lo: Option<u8> = hex_val(s.byte(i + 1))
+        if hi is .None {
+            return .None
+        }
+        if lo is .None {
+            return .None
+        }
+        let h: u8 = hi ?? return .None
+        let l: u8 = lo ?? return .None
+        out.push((h << 4) | l)
+        i += 2
+    }
+    .Some(out)
+}
+
+/// Whether `s` is exactly `len` lowercase hex characters.
+pub fn is_hex(s: str, len: u64) -> bool {
+    if s.len() != len {
+        return false
+    }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `s` is a canonical 64-character lowercase hex BLAKE3 digest.
+pub fn is_valid_hash(s: str) -> bool {
+    is_hex(s, HASH_HEX_LEN)
+}
+
+/// Whether `s` is a canonical 16-character lowercase hex transfer id.
+pub fn is_valid_transfer_id(s: str) -> bool {
+    is_hex(s, TRANSFER_ID_LEN)
+}
+
+/// Whether `s` is a canonical 32-character lowercase hex download token.
+pub fn is_valid_download_token(s: str) -> bool {
+    is_hex(s, DOWNLOAD_TOKEN_LEN)
+}
+
+/// Number of `chunk_size` chunks needed for `size` bytes (0 for an empty file).
+pub fn chunk_count(size: u64, chunk_size: u64) -> u64 {
+    if size == 0 || chunk_size == 0 {
+        return 0
+    }
+    (size + chunk_size - 1) / chunk_size
+}
+
+/// Length in bytes of chunk `index` of a `size`-byte file.
+pub fn chunk_len(size: u64, chunk_size: u64, index: u64) -> u64 {
+    let start: u64 = index * chunk_size
+    if start >= size {
+        return 0
+    }
+    let rem: u64 = size - start
+    if rem < chunk_size {
+        rem
+    } else {
+        chunk_size
+    }
+}
+
+fn ascii_lower(s: str) -> Option<str> {
+    let out: str = ""
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 128u8 {
+            return .None
+        }
+        if b >= 'A' && b <= 'Z' {
+            std.text.push_byte(mut out, b + 32u8)
+        } else {
+            std.text.push_byte(mut out, b)
+        }
+    }
+    .Some(out)
+}
+
+/// Best-effort MIME type from the file extension (lowercase ASCII only).
+pub fn mime_for_name(name: str) -> str {
+    let dot: u64 = name.len()
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == '.' {
+            dot = i
+        }
+        i += 1
+    }
+    if dot >= name.len() {
+        return "application/octet-stream"
+    }
+    let ext_opt = ascii_lower(name[dot + 1..name.len()])
+    if ext_opt is .None {
+        return "application/octet-stream"
+    }
+    let ext: str = ext_opt ?? return "application/octet-stream"
+    if ext == "jpg" || ext == "jpeg" {
+        return "image/jpeg"
+    }
+    if ext == "png" {
+        return "image/png"
+    }
+    if ext == "gif" {
+        return "image/gif"
+    }
+    if ext == "webp" {
+        return "image/webp"
+    }
+    if ext == "jxl" {
+        return "image/jxl"
+    }
+    if ext == "heic" || ext == "heif" {
+        return "image/heic"
+    }
+    if ext == "svg" {
+        return "image/svg+xml"
+    }
+    if ext == "mp4" || ext == "m4v" {
+        return "video/mp4"
+    }
+    if ext == "mov" {
+        return "video/quicktime"
+    }
+    if ext == "webm" {
+        return "video/webm"
+    }
+    if ext == "mkv" {
+        return "video/x-matroska"
+    }
+    if ext == "mp3" {
+        return "audio/mpeg"
+    }
+    if ext == "m4a" {
+        return "audio/mp4"
+    }
+    if ext == "wav" {
+        return "audio/wav"
+    }
+    if ext == "flac" {
+        return "audio/flac"
+    }
+    if ext == "pdf" {
+        return "application/pdf"
+    }
+    if ext == "txt" || ext == "log" || ext == "md" {
+        return "text/plain"
+    }
+    if ext == "html" || ext == "htm" {
+        return "text/html"
+    }
+    if ext == "css" {
+        return "text/css"
+    }
+    if ext == "js" || ext == "mjs" {
+        return "text/javascript"
+    }
+    if ext == "json" {
+        return "application/json"
+    }
+    if ext == "xml" {
+        return "application/xml"
+    }
+    if ext == "zip" {
+        return "application/zip"
+    }
+    if ext == "gz" || ext == "tgz" {
+        return "application/gzip"
+    }
+    if ext == "7z" {
+        return "application/x-7z-compressed"
+    }
+    if ext == "rar" {
+        return "application/vnd.rar"
+    }
+    if ext == "exe" || ext == "dll" {
+        return "application/vnd.microsoft.portable-executable"
+    }
+    "application/octet-stream"
+}
+
+fn is_reserved_device_name(name: str) -> bool {
+    let dot: u64 = name.len()
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == '.' {
+            dot = i
+            break
+        }
+        i += 1
+    }
+    let stem_opt = ascii_lower(name[0..dot])
+    if stem_opt is .None {
+        return false
+    }
+    let stem: str = stem_opt ?? return false
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" {
+        return true
+    }
+    if stem.len() == 4 {
+        let p: u8 = stem.byte(0)
+        let d: u8 = stem.byte(3)
+        if (p == 'c' || p == 'l') && d >= '1' && d <= '9' {
+            let mid: str = stem[1..3].clone()
+            if mid == "om" || mid == "pt" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Validates a sender-supplied file name and returns it unchanged, or `None`
+/// when it is unsafe to use as a leaf under the receive directory. Rejects
+/// empty names, `.`/`..`, path separators, drive/ADS colons, Windows-reserved
+/// characters, control bytes, trailing dots/spaces, reserved device names and
+/// names longer than 255 bytes.
+pub fn sanitize_name(name: str) -> Option<str> {
+    if name.is_empty() || name.len() > 255 {
+        return .None
+    }
+    if name == "." || name == ".." {
+        return .None
+    }
+    let b: [u8] = name
+    for i in 0..b.len {
+        let c: u8 = b[i]
+        if c < 0x20u8 || c == 0x7Fu8 {
+            return .None
+        }
+        if c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' {
+            return .None
+        }
+    }
+    let last: u8 = b[b.len - 1]
+    if last == '.' || last == ' ' {
+        return .None
+    }
+    if is_reserved_device_name(name) {
+        return .None
+    }
+    .Some(name.clone())
+}
+
+/// Checks every invariant of a manifest before the server accepts an offer.
+/// Returns `None` when the manifest is valid.
+pub fn validate_manifest(m: Manifest) -> Option<ValidationError> {
+    if m.protocol != PROTOCOL_VERSION {
+        return .Some(ValidationError { code: ERR_UNSUPPORTED_PROTOCOL, message: "unsupported protocol ${m.protocol} (expected ${PROTOCOL_VERSION})" })
+    }
+    if sanitize_name(m.name) is .None {
+        return .Some(ValidationError { code: ERR_INVALID_NAME, message: "invalid file name" })
+    }
+    if m.chunk_size != CHUNK_SIZE {
+        return .Some(ValidationError { code: ERR_INVALID_MANIFEST, message: "chunk_size must be ${CHUNK_SIZE}" })
+    }
+    if m.size > MAX_FILE_BYTES {
+        return .Some(ValidationError { code: ERR_INVALID_MANIFEST, message: "file too large (max ${MAX_FILE_BYTES} bytes)" })
+    }
+    if m.chunks != chunk_count(m.size, m.chunk_size) {
+        return .Some(ValidationError { code: ERR_INVALID_MANIFEST, message: "chunks does not match size and chunk_size" })
+    }
+    if m.chunks > MAX_CHUNKS {
+        return .Some(ValidationError { code: ERR_INVALID_MANIFEST, message: "too many chunks (max ${MAX_CHUNKS})" })
+    }
+    if m.chunk_hashes.len() != m.chunks {
+        return .Some(ValidationError { code: ERR_INVALID_MANIFEST, message: "chunk_hashes length does not match chunks" })
+    }
+    if !is_valid_hash(m.hash) {
+        return .Some(ValidationError { code: ERR_INVALID_MANIFEST, message: "hash must be 64 lowercase hex characters" })
+    }
+    if !is_valid_hash(m.tree_root) {
+        return .Some(ValidationError { code: ERR_INVALID_MANIFEST, message: "tree_root must be 64 lowercase hex characters" })
+    }
+    for i in 0..m.chunk_hashes.len() {
+        if !is_valid_hash(m.chunk_hashes[i]) {
+            return .Some(ValidationError { code: ERR_INVALID_MANIFEST, message: "chunk_hashes[${i}] must be 64 lowercase hex characters" })
+        }
+    }
+    if m.compression != COMP_NONE {
+        return .Some(ValidationError { code: ERR_UNSUPPORTED_COMPRESSION, message: "compression '${m.compression}' is not supported by this build (only 'none')" })
+    }
+    if m.original_size != m.size {
+        return .Some(ValidationError { code: ERR_INVALID_MANIFEST, message: "original_size must equal size when compression is none" })
+    }
+    .None
+}
+
+/// Builds the error body for a non-2xx JSON response.
+pub fn error_body(status: u16, code: str, message: str) -> ErrorBody {
+    ErrorBody { protocol: PROTOCOL_VERSION, error: code.clone(), message: message.clone(), status: status.to_u64() }
+}

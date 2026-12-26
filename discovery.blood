@@ -1,0 +1,90 @@
+namespace bdrop
+
+// Discovery seam (S4): mDNS/DNS-SD (`_bdrop._tcp.local`) and the QR payload.
+// The skeleton defines the payload format and the manual `host:port` parser;
+// the mDNS responder/browser and QR rendering land in S4.
+
+/// DNS-SD service type advertised on the LAN.
+pub const SERVICE_TYPE: str = "_bdrop._tcp.local"
+
+/// QR / deep-link payload:
+/// `bdrop://<host>:<port>/?fp=<fingerprint>&t=<pairing_token>`
+/// (`t` is omitted when `token` is empty, `fp` when `fingerprint` is empty).
+/// The web UI reads `t` from the query string to pair.
+pub fn qr_payload(host: str, port: u16, fingerprint: str, token: str) -> str {
+    let out: str = "bdrop://${host}:${port}/?"
+    let sep: bool = false
+    if !fingerprint.is_empty() {
+        std.text.push(mut out, "fp=${fingerprint}")
+        sep = true
+    }
+    if !token.is_empty() {
+        if sep {
+            std.text.push(mut out, "&")
+        }
+        std.text.push(mut out, "t=${token}")
+    }
+    out
+}
+
+/// Parses `host:port`, `host` (default port 7717) or `[v6]:port`. Returns the
+/// host without brackets and the port; `None` on malformed input.
+pub fn parse_host_port(s: str) -> Option<(str, u16)> {
+    let trimmed: str = std.text.trim(s)
+    if trimmed.is_empty() {
+        return .None
+    }
+    let host: str = ""
+    let port_str: str = ""
+    if trimmed.byte(0) == '[' {
+        let close: u64 = trimmed.len()
+        let i: u64 = 1
+        while i < trimmed.len() {
+            if trimmed.byte(i) == ']' {
+                close = i
+                break
+            }
+            i += 1
+        }
+        if close >= trimmed.len() {
+            return .None
+        }
+        host = trimmed[1..close].clone()
+        if close + 1 < trimmed.len() {
+            if trimmed.byte(close + 1) != ':' {
+                return .None
+            }
+            port_str = trimmed[close + 2..trimmed.len()].clone()
+        }
+    } else {
+        let colon: u64 = trimmed.len()
+        let i: u64 = 0
+        while i < trimmed.len() {
+            if trimmed.byte(i) == ':' {
+                colon = i
+            }
+            i += 1
+        }
+        if colon >= trimmed.len() {
+            host = trimmed.clone()
+        } else {
+            host = trimmed[0..colon].clone()
+            port_str = trimmed[colon + 1..trimmed.len()].clone()
+        }
+    }
+    if host.is_empty() {
+        return .None
+    }
+    let port: u64 = DEFAULT_PORT.to_u64()
+    if !port_str.is_empty() {
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(port_str)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        if parsed is .None {
+            return .None
+        }
+        port = parsed ?? return .None
+    }
+    if port == 0 || port > 65535 {
+        return .None
+    }
+    .Some((host, port.to_u16()))
+}

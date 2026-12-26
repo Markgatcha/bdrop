@@ -1,0 +1,95 @@
+namespace bdrop
+
+// Store seam (S6): history + resume state persisted under the state dir.
+//
+// The skeleton keeps the transfer table in memory and mirrors it to
+// `<state_dir>/transfers.json` after every state change, so a restarted
+// daemon keeps its history and can resume partial uploads (the partial bytes
+// live in `<state_dir>/parts/<id>.part`). S6 replaces the snapshot with an
+// append-only journal and adds history queries.
+
+/// One transfer record: the manifest, its state machine position, which
+/// chunks have landed, where the bytes live and the per-session download
+/// token.
+@derive(std.Json)
+pub struct Transfer {
+    pub id: str,
+    pub manifest: Manifest,
+    pub status: str,
+    pub received: Vec<u64>,
+    pub received_bytes: u64,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    pub completed_ms: u64,
+    pub path: str,
+    pub part_path: str,
+    pub download_token: str,
+    pub error: str,
+    pub sender: str,
+    pub direction: str,
+}
+
+/// On-disk snapshot at `<state_dir>/transfers.json`.
+@derive(std.Json)
+pub struct StoreFile {
+    pub protocol: u64,
+    pub transfers: Vec<Transfer>,
+}
+
+/// Path of the transfer snapshot under `state_dir`.
+pub fn store_path(state_dir: str) -> str {
+    std.path.join(state_dir, "transfers.json")
+}
+
+/// Loads the transfer snapshot; a missing, malformed or foreign-version file
+/// yields an empty table.
+pub fn load_store(state_dir: str) -> Vec<Transfer> needs { std.sys.Fs } {
+    let path = store_path(state_dir)
+    let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+    if text_opt is .None {
+        return []
+    }
+    let text: str = text_opt ?? return []
+    let parsed: Option<StoreFile> = try { .Some(std.json.decode<StoreFile>(text)?) } catch { std.json.Bad { .. } => .None }
+    if parsed is .None {
+        return []
+    }
+    let sf: StoreFile = parsed ?? return []
+    if sf.protocol != PROTOCOL_VERSION {
+        return []
+    }
+    sf.transfers
+}
+
+/// Atomically replaces `<state_dir>/transfers.json` with `transfers`.
+pub fn save_store(state_dir: str, transfers: Vec<Transfer>) needs { std.sys.Fs } {
+    let sf = StoreFile { protocol: PROTOCOL_VERSION, transfers: transfers.clone() }
+    let json = std.json.encode(sf)
+    std.sys.Fs.write_atomic(store_path(state_dir), json) catch { std.sys.IoError { .. } => () }
+}
+
+/// Wire view of a transfer for the JSON API.
+pub fn transfer_info(t: Transfer) -> TransferInfo {
+    TransferInfo {
+        protocol: PROTOCOL_VERSION,
+        id: t.id.clone(),
+        name: t.manifest.name.clone(),
+        size: t.manifest.size,
+        mime: t.manifest.mime.clone(),
+        hash: t.manifest.hash.clone(),
+        chunk_size: t.manifest.chunk_size,
+        chunks: t.manifest.chunks,
+        received_chunks: t.received.clone(),
+        missing_chunks: missing_chunks(t),
+        received_bytes: t.received_bytes,
+        status: t.status.clone(),
+        direction: t.direction.clone(),
+        sender: t.sender.clone(),
+        created_ms: t.created_ms,
+        updated_ms: t.updated_ms,
+        completed_ms: t.completed_ms,
+        path: t.path.clone(),
+        download_token: t.download_token.clone(),
+        error: t.error.clone(),
+    }
+}

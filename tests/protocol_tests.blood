@@ -1,0 +1,173 @@
+namespace bdrop
+
+test "hex encode and decode round trip" {
+    assert hex_encode(b"") == ""
+    assert hex_encode(b"\x00\x0f\xa5\xff") == "000fa5ff"
+    let raw = hex_decode("000fa5ff") ?? []
+    assert raw.len() == 4
+    assert raw[0] == 0x00u8 && raw[1] == 0x0fu8 && raw[2] == 0xa5u8 && raw[3] == 0xffu8
+    assert hex_decode("abc") is .None
+    assert hex_decode("zz") is .None
+    assert hex_decode("AB") is .None
+    assert is_valid_hash("af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262")
+    assert !is_valid_hash("af1349b9")
+    assert is_valid_transfer_id("0123456789abcdef")
+    assert !is_valid_transfer_id("0123456789ABCDEF")
+    assert is_valid_download_token("0123456789abcdef0123456789abcdef")
+}
+
+test "chunk_count and chunk_len" {
+    assert chunk_count(0, CHUNK_SIZE) == 0
+    assert chunk_count(1, CHUNK_SIZE) == 1
+    assert chunk_count(CHUNK_SIZE, CHUNK_SIZE) == 1
+    assert chunk_count(CHUNK_SIZE + 1, CHUNK_SIZE) == 2
+    assert chunk_count(10 * 1024 * 1024, CHUNK_SIZE) == 3
+    assert chunk_len(10, CHUNK_SIZE, 0) == 10
+    assert chunk_len(CHUNK_SIZE + 5, CHUNK_SIZE, 0) == CHUNK_SIZE
+    assert chunk_len(CHUNK_SIZE + 5, CHUNK_SIZE, 1) == 5
+    assert chunk_len(CHUNK_SIZE + 5, CHUNK_SIZE, 2) == 0
+}
+
+test "sanitize_name rejects traversal and reserved names" {
+    assert sanitize_name("photo.jpg") is .Some(_)
+    assert sanitize_name("a b (1).txt") is .Some(_)
+    assert sanitize_name("caf\u{e9}.txt") is .Some(_)
+    assert sanitize_name("") is .None
+    assert sanitize_name(".") is .None
+    assert sanitize_name("..") is .None
+    assert sanitize_name("../etc/passwd") is .None
+    assert sanitize_name("a/b") is .None
+    assert sanitize_name("a\\b") is .None
+    assert sanitize_name("C:evil.txt") is .None
+    assert sanitize_name("CON") is .None
+    assert sanitize_name("nul.txt") is .None
+    assert sanitize_name("COM1") is .None
+    assert sanitize_name("lpt9.log") is .None
+    assert sanitize_name("trailing.") is .None
+    assert sanitize_name("trailing ") is .None
+    assert sanitize_name("bad\u{7f}name") is .None
+    assert sanitize_name("line\nbreak") is .None
+}
+
+test "mime_for_name maps common extensions" {
+    assert mime_for_name("a.jpg") == "image/jpeg"
+    assert mime_for_name("a.JPEG") == "image/jpeg"
+    assert mime_for_name("a.png") == "image/png"
+    assert mime_for_name("a.mp4") == "video/mp4"
+    assert mime_for_name("a.json") == "application/json"
+    assert mime_for_name("noext") == "application/octet-stream"
+    assert mime_for_name("a.unknownext") == "application/octet-stream"
+}
+
+test "validate_manifest accepts a built manifest and rejects broken ones" {
+    let data: [u8] = b"hello bdrop"
+    let m = build_manifest("hello.txt", data, "tester", 42)
+    assert validate_manifest(m) is .None
+    assert m.chunks == 1
+    assert m.hash == hash_bytes(data)
+    assert m.chunk_hashes[0] == hash_bytes(data)
+    assert m.tree_root == hash_bytes(hex_decode(m.chunk_hashes[0]) ?? [])
+    assert m.mime == "text/plain"
+    assert m.compression == "none"
+    assert m.original_size == m.size
+
+    let bad_proto = Manifest { protocol: 2, name: m.name.clone(), size: m.size, mime: m.mime.clone(), chunk_size: m.chunk_size, chunks: m.chunks, hash: m.hash.clone(), tree_root: m.tree_root.clone(), chunk_hashes: m.chunk_hashes.clone(), compression: m.compression.clone(), original_size: m.original_size, sender: m.sender.clone(), created_ms: m.created_ms }
+    let e1 = validate_manifest(bad_proto) ?? ValidationError { code: "", message: "" }
+    assert e1.code == ERR_UNSUPPORTED_PROTOCOL
+
+    let bad_name = Manifest { protocol: 1, name: "../evil", size: m.size, mime: m.mime.clone(), chunk_size: m.chunk_size, chunks: m.chunks, hash: m.hash.clone(), tree_root: m.tree_root.clone(), chunk_hashes: m.chunk_hashes.clone(), compression: m.compression.clone(), original_size: m.original_size, sender: m.sender.clone(), created_ms: m.created_ms }
+    let e2 = validate_manifest(bad_name) ?? ValidationError { code: "", message: "" }
+    assert e2.code == ERR_INVALID_NAME
+
+    let bad_chunk_size = Manifest { protocol: 1, name: m.name.clone(), size: m.size, mime: m.mime.clone(), chunk_size: 1024, chunks: m.chunks, hash: m.hash.clone(), tree_root: m.tree_root.clone(), chunk_hashes: m.chunk_hashes.clone(), compression: m.compression.clone(), original_size: m.original_size, sender: m.sender.clone(), created_ms: m.created_ms }
+    let e3 = validate_manifest(bad_chunk_size) ?? ValidationError { code: "", message: "" }
+    assert e3.code == ERR_INVALID_MANIFEST
+
+    let bad_hash = Manifest { protocol: 1, name: m.name.clone(), size: m.size, mime: m.mime.clone(), chunk_size: m.chunk_size, chunks: m.chunks, hash: "nothex", tree_root: m.tree_root.clone(), chunk_hashes: m.chunk_hashes.clone(), compression: m.compression.clone(), original_size: m.original_size, sender: m.sender.clone(), created_ms: m.created_ms }
+    let e4 = validate_manifest(bad_hash) ?? ValidationError { code: "", message: "" }
+    assert e4.code == ERR_INVALID_MANIFEST
+
+    let bad_comp = Manifest { protocol: 1, name: m.name.clone(), size: m.size, mime: m.mime.clone(), chunk_size: m.chunk_size, chunks: m.chunks, hash: m.hash.clone(), tree_root: m.tree_root.clone(), chunk_hashes: m.chunk_hashes.clone(), compression: "zstd", original_size: m.original_size, sender: m.sender.clone(), created_ms: m.created_ms }
+    let e5 = validate_manifest(bad_comp) ?? ValidationError { code: "", message: "" }
+    assert e5.code == ERR_UNSUPPORTED_COMPRESSION
+
+    let bad_chunks = Manifest { protocol: 1, name: m.name.clone(), size: m.size, mime: m.mime.clone(), chunk_size: m.chunk_size, chunks: 2, hash: m.hash.clone(), tree_root: m.tree_root.clone(), chunk_hashes: m.chunk_hashes.clone(), compression: m.compression.clone(), original_size: m.original_size, sender: m.sender.clone(), created_ms: m.created_ms }
+    let e6 = validate_manifest(bad_chunks) ?? ValidationError { code: "", message: "" }
+    assert e6.code == ERR_INVALID_MANIFEST
+}
+
+test "empty file manifest has zero chunks and the empty BLAKE3" {
+    let m = build_manifest("empty.bin", b"", "tester", 1)
+    assert m.size == 0
+    assert m.chunks == 0
+    assert m.chunk_hashes.len() == 0
+    assert m.hash == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    assert m.tree_root == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    assert validate_manifest(m) is .None
+    assert verify_chunk_hashes(m)
+    assert verify_file(m, b"")
+}
+
+test "wire types round trip through JSON" {
+    let m = build_manifest("a.txt", b"abc", "tester", 7)
+    let offer = Offer { protocol: PROTOCOL_VERSION, manifest: m.clone() }
+    let text = std.json.encode(offer)
+    let back: Offer = std.json.decode<Offer>(text) ?? Offer { protocol: 0, manifest: build_manifest("x", b"", "", 0) }
+    assert back.protocol == 1
+    assert back.manifest.name == "a.txt"
+    assert back.manifest.hash == m.hash
+    assert back.manifest.chunk_hashes[0] == m.chunk_hashes[0]
+
+    let or = OfferResponse { protocol: 1, id: "0123456789abcdef", status: STATUS_ACCEPTED, dedup: false, received_chunks: [0], missing_chunks: [], upload_url: "/api/upload/0123456789abcdef", download_url: "/api/download/0123456789abcdef", download_token: "0123456789abcdef0123456789abcdef" }
+    let or2: OfferResponse = std.json.decode<OfferResponse>(std.json.encode(or)) ?? OfferResponse { protocol: 0, id: "", status: "", dedup: false, received_chunks: [], missing_chunks: [], upload_url: "", download_url: "", download_token: "" }
+    assert or2.id == "0123456789abcdef"
+    assert or2.received_chunks.len() == 1 && or2.received_chunks[0] == 0
+
+    let eb = error_body(401, ERR_UNAUTHORIZED, "no token")
+    let eb2: ErrorBody = std.json.decode<ErrorBody>(std.json.encode(eb)) ?? ErrorBody { protocol: 0, error: "", message: "", status: 0 }
+    assert eb2.error == "unauthorized" && eb2.status == 401
+}
+
+test "parse_host_port and qr_payload" {
+    let a = parse_host_port("127.0.0.1:7717") ?? ("", 0u16)
+    assert a.0 == "127.0.0.1" && a.1 == 7717
+    let b = parse_host_port("laptop.local") ?? ("", 0u16)
+    assert b.0 == "laptop.local" && b.1 == 7717
+    let c = parse_host_port("[::1]:7718") ?? ("", 0u16)
+    assert c.0 == "::1" && c.1 == 7718
+    assert parse_host_port("") is .None
+    assert parse_host_port(":7717") is .None
+    assert parse_host_port("host:notaport") is .None
+    assert parse_host_port("host:0") is .None
+    assert parse_host_port("host:70000") is .None
+    assert qr_payload("192.168.1.5", 7717, "fp123", "tok456") == "bdrop://192.168.1.5:7717/?fp=fp123&t=tok456"
+    assert qr_payload("h", 7717, "", "tok") == "bdrop://h:7717/?t=tok"
+    assert qr_payload("h", 7717, "fp", "") == "bdrop://h:7717/?fp=fp"
+}
+
+test "pairing tokens and constant-time compare" {
+    let p = Pairing { pin: "123456", token: "0123456789abcdef0123456789abcdef", created_ms: 1 }
+    assert valid_pairing(p)
+    assert check_pairing_token(p, "123456")
+    assert check_pairing_token(p, "0123456789abcdef0123456789abcdef")
+    assert !check_pairing_token(p, "123457")
+    assert !check_pairing_token(p, "")
+    assert !check_pairing_token(p, "0123456789abcdef0123456789abcdee")
+    assert ct_eq("abc", "abc")
+    assert !ct_eq("abc", "abd")
+    assert !ct_eq("abc", "ab")
+    let bad = Pairing { pin: "12ab56", token: "0123456789abcdef0123456789abcdef", created_ms: 1 }
+    assert !valid_pairing(bad)
+}
+
+test "compress seam passes none through and refuses unknown modes" {
+    assert compression_supported("none")
+    assert !compression_supported("zstd")
+    let out = compress_chunk("none", b"abc") ?? []
+    assert out.len() == 3
+    let back = decompress_chunk("none", out[0..out.len()], 3) ?? []
+    assert back.len() == 3 && back[0] == 'a'
+    assert decompress_chunk("none", out[0..out.len()], 4) is .None
+    assert compress_chunk("zstd", b"abc") is .None
+    assert !jxl_recompressible(b"\xff\xd8\xff\xe0")
+}

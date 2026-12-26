@@ -1,0 +1,360 @@
+namespace bdrop
+
+fn usage_text() -> str {
+    "bdrop ${VERSION} - hyper-fast file & image transfer (protocol ${PROTOCOL_VERSION})\n\nusage:\n  bdrop serve [--port 7717] [--host 127.0.0.1] [--dir <receive dir>] [--state <state dir>] [--web <web dir>] [--device <name>] [--manual-accept]\n  bdrop send <file> <host:port> [--token <pairing token>] [--name <display name>] [--sender <device name>]\n  bdrop info [host:port]\n  bdrop receive [host:port]      (stub in the v0.1.0 skeleton; S6)\n  bdrop discover                 (stub in the v0.1.0 skeleton; S4)\n  bdrop --version\n  bdrop --help\n\nUploads require the pairing token printed by `bdrop serve` (or `bdrop info`):\npass --token, set BDROP_TOKEN, or run `bdrop send` on the daemon machine (it\nreads <state dir>/pairing.json). The pairing PIN works as a token too.\n\nexit codes: 0 success, 1 transfer/IO error, 2 usage error\n"
+}
+
+fn basename(path: str) -> str {
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        let b: u8 = path.byte(i)
+        if b == '/' || b == '\\' {
+            cut = i + 1
+        }
+        i += 1
+    }
+    path[cut..path.len()].clone()
+}
+
+fn dirname(path: str) -> str {
+    let cut: u64 = 0
+    let found: bool = false
+    let i: u64 = 0
+    while i < path.len() {
+        let b: u8 = path.byte(i)
+        if b == '/' || b == '\\' {
+            cut = i
+            found = true
+        }
+        i += 1
+    }
+    if !found {
+        return "."
+    }
+    if cut == 0 {
+        return path[0..1].clone()
+    }
+    path[0..cut].clone()
+}
+
+fn home_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("USERPROFILE") is .Some(v) {
+        return v
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(v) {
+        return v
+    }
+    "."
+}
+
+fn default_state_dir() -> str needs { std.sys.Env } {
+    std.path.join(home_dir(), ".bdrop")
+}
+
+fn parse_u64_flag(s: str, flag: str) -> u64 fails { Error } {
+    std.num.parse_u64(s) catch {
+        std.Malformed { .. } => fail Error { message: "invalid value for ${flag}: '${s}'" },
+        std.Overflow { .. } => fail Error { message: "invalid value for ${flag}: '${s}'" },
+    }
+}
+
+fn resolve_web_dir() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var_non_empty("BDROP_WEB_DIR") is .Some(v) {
+        return v
+    }
+    let cwd_ok = std.sys.Fs.exists(std.path.join("web", "index.html")) catch { std.sys.IoError { .. } => false }
+    if cwd_ok {
+        return "web"
+    }
+    let exe = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" }
+    if !exe.is_empty() {
+        let exe_web = std.path.join(dirname(exe), "web")
+        let exe_ok = std.sys.Fs.exists(std.path.join(exe_web, "index.html")) catch { std.sys.IoError { .. } => false }
+        if exe_ok {
+            return exe_web
+        }
+    }
+    "web"
+}
+
+fn local_pairing_token() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let p_opt = load_pairing(default_state_dir())
+    if p_opt is .Some(p) {
+        return .Some(p.token.clone())
+    }
+    .None
+}
+
+fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let port: u64 = DEFAULT_PORT.to_u64()
+    let host: str = "127.0.0.1"
+    let state_dir: str = default_state_dir()
+    let receive_dir: str = ""
+    let web_dir: str = ""
+    let device: str = ""
+    let auto_accept: bool = true
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--port" && i + 1 < args.len() {
+            port = parse_u64_flag(args[i + 1], "--port") catch { Error { message } => { std.sys.Stdio.eprintln("bdrop: ${message}"); return 2 } }
+            i += 2
+        } else if a == "--host" && i + 1 < args.len() {
+            host = args[i + 1].clone()
+            i += 2
+        } else if a == "--dir" && i + 1 < args.len() {
+            receive_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--state" && i + 1 < args.len() {
+            state_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--web" && i + 1 < args.len() {
+            web_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--device" && i + 1 < args.len() {
+            device = args[i + 1].clone()
+            i += 2
+        } else if a == "--manual-accept" {
+            auto_accept = false
+            i += 1
+        } else if a.starts_with("--") {
+            std.sys.Stdio.eprintln("bdrop: unknown option '${a}'")
+            return 2
+        } else {
+            std.sys.Stdio.eprintln("bdrop: unexpected argument '${a}'")
+            return 2
+        }
+    }
+    if port == 0 || port > 65535 {
+        std.sys.Stdio.eprintln("bdrop: --port must be 1..65535")
+        return 2
+    }
+    if parse_ipv4(host) is .None {
+        std.sys.Stdio.eprintln("bdrop: --host must be an IPv4 address (e.g. 127.0.0.1 or 0.0.0.0)")
+        return 2
+    }
+    if receive_dir.is_empty() {
+        receive_dir = std.path.join(state_dir, "received")
+    }
+    if device.is_empty() {
+        device = std.sys.Env.hostname() catch { std.sys.IoError { .. } => "bdrop" }
+        if device.is_empty() {
+            device = "bdrop"
+        }
+    }
+    if web_dir.is_empty() {
+        web_dir = resolve_web_dir()
+    }
+    std.sys.Fs.make_dir_all(state_dir) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bdrop: cannot create state dir '${state_dir}'"); return 1 } }
+    std.sys.Fs.make_dir_all(receive_dir) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bdrop: cannot create receive dir '${receive_dir}'"); return 1 } }
+    std.sys.Fs.make_dir_all(std.path.join(state_dir, "parts")) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bdrop: cannot create parts dir"); return 1 } }
+    let pairing_opt = load_or_create_pairing(state_dir, now_ms())
+    if pairing_opt is .None {
+        std.sys.Stdio.eprintln("bdrop: cannot load or create pairing token in '${state_dir}'")
+        return 1
+    }
+    let pairing: Pairing = pairing_opt ?? return 1
+    let cfg = ServerConfig {
+        port: port.to_u16(),
+        host: host.clone(),
+        receive_dir: receive_dir.clone(),
+        state_dir: state_dir.clone(),
+        web_dir: web_dir.clone(),
+        device: device.clone(),
+        auto_accept,
+        pairing: pairing.clone(),
+    }
+    let auto_str: str = if auto_accept { "on" } else { "off" }
+    std.sys.Stdio.eprintln("bdrop ${VERSION} (protocol ${PROTOCOL_VERSION}) - Blood file drop")
+    std.sys.Stdio.eprintln("  listening:     http://${host}:${port}")
+    std.sys.Stdio.eprintln("  receive dir:   ${receive_dir}")
+    std.sys.Stdio.eprintln("  state dir:     ${state_dir}")
+    std.sys.Stdio.eprintln("  web UI:        ${web_dir}")
+    std.sys.Stdio.eprintln("  device:        ${device}")
+    std.sys.Stdio.eprintln("  pairing PIN:   ${pairing.pin}")
+    std.sys.Stdio.eprintln("  pairing token: ${pairing.token}")
+    std.sys.Stdio.eprintln("  auto-accept:   ${auto_str}")
+    std.sys.Stdio.eprintln("  TLS:           off (v0.1.0 skeleton; TLS 1.3 lands in S1)")
+    serve_http(move cfg)
+}
+
+fn cmd_send(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, http.Client } {
+    let file: str = ""
+    let target: str = ""
+    let token: str = ""
+    let name: str = ""
+    let sender: str = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--token" && i + 1 < args.len() {
+            token = args[i + 1].clone()
+            i += 2
+        } else if a == "--name" && i + 1 < args.len() {
+            name = args[i + 1].clone()
+            i += 2
+        } else if a == "--sender" && i + 1 < args.len() {
+            sender = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--") {
+            std.sys.Stdio.eprintln("bdrop: unknown option '${a}'")
+            return 2
+        } else if file.is_empty() {
+            file = a.clone()
+            i += 1
+        } else if target.is_empty() {
+            target = a.clone()
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("bdrop: unexpected argument '${a}'")
+            return 2
+        }
+    }
+    if file.is_empty() || target.is_empty() {
+        std.sys.Stdio.eprintln("bdrop: usage: bdrop send <file> <host:port> [--token <token>] [--name <name>] [--sender <name>]")
+        return 2
+    }
+    let hp_opt = parse_host_port(target)
+    if hp_opt is .None {
+        std.sys.Stdio.eprintln("bdrop: invalid target '${target}' (expected host:port)")
+        return 2
+    }
+    let hp = hp_opt ?? return 2
+    let host: str = hp.0
+    let port: u16 = hp.1
+    if token.is_empty() {
+        if std.sys.Env.var_non_empty("BDROP_TOKEN") is .Some(v) {
+            token = v
+        }
+    }
+    if token.is_empty() {
+        let local = local_pairing_token()
+        if local is .Some(v) {
+            token = v
+        }
+    }
+    if token.is_empty() {
+        std.sys.Stdio.eprintln("bdrop: no pairing token: pass --token <token>, set BDROP_TOKEN, or run on the daemon machine")
+        return 2
+    }
+    if name.is_empty() {
+        name = basename(file)
+    }
+    if sender.is_empty() {
+        sender = std.sys.Env.hostname() catch { std.sys.IoError { .. } => "bdrop" }
+        if sender.is_empty() {
+            sender = "bdrop"
+        }
+    }
+    let url = "http://${host}:${port}"
+    let timer = std.time.Timer.start()
+    let res = send_file(SendOptions { url: url.clone(), token: token.clone(), sender: sender.clone() }, file.clone(), name.clone())
+    let ms: u64 = timer.elapsed_ns() / 1_000_000
+    if !res.ok {
+        std.sys.Stdio.eprintln("bdrop: send failed: ${res.message}")
+        return 1
+    }
+    let line: str = "sent ${name} (${res.size} bytes, ${res.chunks} chunks) to ${url} in ${ms} ms"
+    if res.dedup {
+        std.text.push(mut line, " [dedup: already on server]")
+    } else if res.skipped_chunks > 0 {
+        std.text.push(mut line, " [resumed: ${res.skipped_chunks} chunks already present]")
+    }
+    std.text.push(mut line, "\n  id:     ${res.id}\n  blake3: ${res.hash}\n")
+    std.sys.Stdio.write_out(line) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+fn cmd_info(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, http.Client } {
+    if args.len() == 0 {
+        let state_dir = default_state_dir()
+        std.sys.Stdio.eprintln("bdrop ${VERSION} (protocol ${PROTOCOL_VERSION})")
+        std.sys.Stdio.eprintln("  state dir:   ${state_dir}")
+        std.sys.Stdio.eprintln("  receive dir: ${std.path.join(state_dir, "received")}")
+        let p_opt = load_pairing(state_dir)
+        if p_opt is .Some(p) {
+            std.sys.Stdio.eprintln("  pairing PIN:   ${p.pin}")
+            std.sys.Stdio.eprintln("  pairing token: ${p.token}")
+        } else {
+            std.sys.Stdio.eprintln("  pairing:     not initialized (run `bdrop serve` once)")
+        }
+        return 0
+    }
+    let target = args[0]
+    let hp_opt = parse_host_port(target)
+    if hp_opt is .None {
+        std.sys.Stdio.eprintln("bdrop: invalid target '${target}' (expected host:port)")
+        return 2
+    }
+    let hp = hp_opt ?? return 2
+    let url = "http://${hp.0}:${hp.1}/api/info"
+    let req = http.ClientRequest.get(url)
+    let resp = http.Client.execute(req) catch { _ => { std.sys.Stdio.eprintln("bdrop: cannot reach ${url}"); return 1 } }
+    let status: u16 = resp.status
+    let text: str = resp.text() catch { _ => "" }
+    if status != 200 {
+        std.sys.Stdio.eprintln("bdrop: /api/info answered ${status}")
+        return 1
+    }
+    std.sys.Stdio.write_out("${text}\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+fn cmd_receive(_args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bdrop: `receive` is not implemented in the v0.1.0 skeleton (S6).")
+    std.sys.Stdio.eprintln("Incoming offers are accepted automatically by `bdrop serve`; with --manual-accept use POST /api/accept/{id}.")
+    2
+}
+
+fn cmd_discover(_args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bdrop: `discover` is not implemented in the v0.1.0 skeleton (mDNS/DNS-SD lands in S4).")
+    std.sys.Stdio.eprintln("Pass host:port explicitly, e.g. `bdrop send file.bin 192.168.1.20:7717`.")
+    2
+}
+
+fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, http.Client } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln(usage_text())
+        return 2
+    }
+    let cmd = args[0]
+    let rest: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        rest.push(args[i].clone())
+        i += 1
+    }
+    if cmd == "--version" || cmd == "-V" {
+        std.sys.Stdio.write_out("bdrop ${VERSION} (protocol ${PROTOCOL_VERSION})\n") catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        std.sys.Stdio.write_out(usage_text()) catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    if cmd == "serve" {
+        return cmd_serve(rest)
+    }
+    if cmd == "send" {
+        return cmd_send(rest)
+    }
+    if cmd == "info" {
+        return cmd_info(rest)
+    }
+    if cmd == "receive" {
+        return cmd_receive(rest)
+    }
+    if cmd == "discover" {
+        return cmd_discover(rest)
+    }
+    std.sys.Stdio.eprintln("bdrop: unknown command '${cmd}' (try bdrop --help)")
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        run_cli()
+    }
+}

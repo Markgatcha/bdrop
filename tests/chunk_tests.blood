@@ -1,0 +1,102 @@
+namespace bdrop
+
+test "hash_bytes matches the BLAKE3 test vectors" {
+    assert hash_bytes(b"") == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    assert hash_bytes(b"abc") == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+}
+
+test "hash_file matches hash_bytes on a multi-block file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let data: Vec<u8> = []
+        let i: u64 = 0
+        while i < 10000 {
+            data.push((i % 251).to_u8())
+            i += 1
+        }
+        std.sys.Fs.write("/a.bin", data.clone()) catch { std.sys.IoError { .. } => assert false }
+        let want = hash_bytes(data[0..data.len()])
+        let got = hash_file("/a.bin") ?? ""
+        assert got == want
+    }
+}
+
+test "hash_file matches hash_bytes on a real temp file over 4 MiB" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new() catch { std.sys.IoError { .. } => { assert false; return } }
+        defer { t.close() catch { std.sys.IoError { .. } => () } }
+        let data: Vec<u8> = []
+        let i: u64 = 0
+        while i < 5_000_000 {
+            data.push((i % 251).to_u8())
+            i += 1
+        }
+        let path = t.join("big.bin")?
+        std.sys.Fs.write(path, data.clone()) catch { std.sys.IoError { .. } => assert false }
+        let want = hash_bytes(data[0..data.len()])
+        let got = hash_file(path) ?? ""
+        assert got == want
+    }
+}
+
+test "store_chunk and finalize_transfer assemble a multi-chunk file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let data: Vec<u8> = []
+        let i: u64 = 0
+        while i < CHUNK_SIZE * 2 + 1234 {
+            data.push(((i * 7) % 251).to_u8())
+            i += 1
+        }
+        let m = build_manifest("big.bin", data[0..data.len()], "tester", 1)
+        assert m.chunks == 3
+        assert m.size == data.len()
+        assert verify_chunk_hashes(m)
+        assert verify_file(m, data[0..data.len()])
+        let t = new_transfer("0123456789abcdef", m, "tok", 1, "in")
+        t.part_path = part_path_for("/state", t.id)
+        t.status = STATUS_ACCEPTED
+        std.sys.Fs.make_dir_all("/state/parts") catch { std.sys.IoError { .. } => assert false }
+        std.sys.Fs.make_dir_all("/recv") catch { std.sys.IoError { .. } => assert false }
+        let c0 = chunk_bytes(data[0..data.len()], 0)
+        let o0 = store_chunk(mut t, 0, c0[0..c0.len()], 2)
+        assert o0.ok && !o0.complete
+        let c1 = chunk_bytes(data[0..data.len()], 1)
+        let o1 = store_chunk(mut t, 1, c1[0..c1.len()], 3)
+        assert o1.ok && !o1.complete
+        let c2 = chunk_bytes(data[0..data.len()], 2)
+        let o2 = store_chunk(mut t, 2, c2[0..c2.len()], 4)
+        assert o2.ok && o2.complete
+        assert finalize_transfer(mut t, "/recv", 5)
+        assert t.status == STATUS_COMPLETE
+        let stored = std.sys.Fs.read("/recv/big.bin") catch { std.sys.IoError { .. } => [] }
+        assert stored.len() == data.len()
+        assert hash_bytes(stored[0..stored.len()]) == m.hash
+    }
+}
+
+test "write_at places chunks at their offsets on a real temp file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new() catch { std.sys.IoError { .. } => { assert false; return } }
+        defer { t.close() catch { std.sys.IoError { .. } => () } }
+        let data: Vec<u8> = []
+        let i: u64 = 0
+        while i < CHUNK_SIZE * 2 + 1234 {
+            data.push(((i * 7) % 251).to_u8())
+            i += 1
+        }
+        let m = build_manifest("big.bin", data[0..data.len()], "tester", 1)
+        let path = t.join("big.part")?
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate) catch { std.sys.IoError { .. } => { assert false; return } }
+        let c0 = chunk_bytes(data[0..data.len()], 0)
+        let w0 = std.sys.Fs.write_at(fd, 0, c0[0..c0.len()]) catch { std.sys.IoError { .. } => 0 }
+        let c1 = chunk_bytes(data[0..data.len()], 1)
+        let w1 = std.sys.Fs.write_at(fd, CHUNK_SIZE, c1[0..c1.len()]) catch { std.sys.IoError { .. } => 0 }
+        let c2 = chunk_bytes(data[0..data.len()], 2)
+        let w2 = std.sys.Fs.write_at(fd, CHUNK_SIZE * 2, c2[0..c2.len()]) catch { std.sys.IoError { .. } => 0 }
+        std.sys.Fs.close_quiet(move fd)
+        assert w0 == CHUNK_SIZE
+        assert w1 == CHUNK_SIZE
+        assert w2 == 1234
+        let got = hash_file(path) ?? ""
+        assert got == m.hash
+    }
+}

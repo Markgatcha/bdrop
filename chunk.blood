@@ -1,0 +1,118 @@
+namespace bdrop
+
+// Chunking, BLAKE3 Merkle tree, verification and dedup helpers (seam S2).
+//
+// Layout for a file of `size` bytes with `chunk_size = 4 MiB`:
+// - `chunks = ceil(size / chunk_size)` (0 for an empty file).
+// - chunk `i` covers `[i * chunk_size, min(size, (i + 1) * chunk_size))`.
+// - `chunk_hashes[i] = BLAKE3(chunk_i)` (the Merkle leaves, lowercase hex).
+// - `tree_root = BLAKE3(chunk_hashes[0] || ... || chunk_hashes[n-1])` where
+//   each leaf contributes its raw 32 bytes (BLAKE3("") when there are no
+//   chunks).
+// - `hash = BLAKE3(file)` (the end-to-end identity, identical to `b3sum`).
+
+fn hex32(h: [u8; 32]) -> str {
+    let v: Vec<u8> = []
+    for i in 0..32 {
+        v.push(h[i])
+    }
+    hex_encode(v)
+}
+
+/// Lowercase hex BLAKE3 digest of `bytes`.
+pub fn hash_bytes(bytes: [u8]) -> str {
+    hex32(std.hash.blake3(bytes))
+}
+
+/// Merkle root over the chunk hashes: BLAKE3 of the concatenated raw 32-byte
+/// leaves. Invalid hex leaves are skipped (manifests are validated first).
+pub fn tree_root_of(chunk_hashes: Vec<str>) -> str {
+    let all: Vec<u8> = []
+    for i in 0..chunk_hashes.len() {
+        let raw_opt = hex_decode(chunk_hashes[i])
+        if raw_opt is .Some(raw) {
+            for j in 0..raw.len() {
+                all.push(raw[j])
+            }
+        }
+    }
+    hash_bytes(all[0..all.len()])
+}
+
+/// Builds the manifest for `data` as `name`: 4 MiB chunks, per-chunk BLAKE3
+/// leaves, Merkle root and whole-file BLAKE3.
+pub fn build_manifest(name: str, data: [u8], sender: str, created_ms: u64) -> Manifest {
+    let size: u64 = data.len
+    let chunks: u64 = chunk_count(size, CHUNK_SIZE)
+    let hashes: Vec<str> = []
+    let i: u64 = 0
+    while i < chunks {
+        let start: u64 = i * CHUNK_SIZE
+        let end: u64 = start + chunk_len(size, CHUNK_SIZE, i)
+        hashes.push(hash_bytes(data[start..end]))
+        i += 1
+    }
+    Manifest {
+        protocol: PROTOCOL_VERSION,
+        name: name.clone(),
+        size,
+        mime: mime_for_name(name),
+        chunk_size: CHUNK_SIZE,
+        chunks,
+        hash: hash_bytes(data),
+        tree_root: tree_root_of(hashes.clone()),
+        chunk_hashes: hashes,
+        compression: COMP_NONE,
+        original_size: size,
+        sender: sender.clone(),
+        created_ms,
+    }
+}
+
+/// Whether `bytes` is exactly chunk `index` of `m`: right length and BLAKE3
+/// digest equal to the manifest leaf.
+pub fn verify_chunk(m: Manifest, index: u64, bytes: [u8]) -> bool {
+    if index >= m.chunks {
+        return false
+    }
+    if bytes.len != chunk_len(m.size, m.chunk_size, index) {
+        return false
+    }
+    hash_bytes(bytes) == m.chunk_hashes[index]
+}
+
+/// Whether `data` is the whole file described by `m`.
+pub fn verify_file(m: Manifest, data: [u8]) -> bool {
+    data.len == m.size && hash_bytes(data) == m.hash
+}
+
+/// Whether `m.tree_root` matches `m.chunk_hashes`.
+pub fn verify_chunk_hashes(m: Manifest) -> bool {
+    tree_root_of(m.chunk_hashes.clone()) == m.tree_root
+}
+
+/// Owned copy of chunk `index` of `data`.
+pub fn chunk_bytes(data: [u8], index: u64) -> Vec<u8> {
+    let start: u64 = index * CHUNK_SIZE
+    let end: u64 = start + chunk_len(data.len, CHUNK_SIZE, index)
+    std.slice.to_vec(data[start..end])
+}
+
+/// Streaming BLAKE3 of the file at `path` (lowercase hex), or `None` on IO
+/// error. Reads in 4 MiB blocks so memory stays bounded for large files.
+pub fn hash_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = std.hash.Blake3.new()
+    let buf = std.bytes.Bytes.with_capacity(CHUNK_SIZE)
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_some(fd, mut buf) catch { std.sys.IoError { .. } => return .None }
+        if n == 0 {
+            break
+        }
+        std.hash.Blake3.update(mut h, buf.view_of())
+    }
+    .Some(hex32(std.hash.Blake3.finish(h)))
+}
+

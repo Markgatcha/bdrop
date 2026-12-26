@@ -1,0 +1,277 @@
+namespace bdrop
+
+// Transfer engine seam (S2): sender/receiver state machines, resume, parallel
+// streams.
+//
+// The skeleton implements the sequential receiver state machine used by the
+// daemon (`store_chunk` + `finalize_transfer`) and the sequential sender used
+// by `bdrop send` (`send_file`). S2 layers parallel chunk streams and
+// pipelining on top of the same wire contract.
+
+/// Whether chunk `index` has already landed for `t`.
+pub fn received_contains(t: Transfer, index: u64) -> bool {
+    for i in 0..t.received.len() {
+        if t.received[i] == index {
+            return true
+        }
+    }
+    false
+}
+
+/// Chunk indices still missing for `t`, in ascending order.
+pub fn missing_chunks(t: Transfer) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < t.manifest.chunks {
+        if !received_contains(t, i) {
+            out.push(i)
+        }
+        i += 1
+    }
+    out
+}
+
+/// Path of the partial file for transfer `id` under `state_dir`.
+pub fn part_path_for(state_dir: str, id: str) -> str {
+    std.path.join(std.path.join(state_dir, "parts"), "${id}.part")
+}
+
+/// Fresh transfer record in `pending` state.
+pub fn new_transfer(id: str, manifest: Manifest, download_token: str, now_ms: u64, direction: str) -> Transfer {
+    let sender: str = manifest.sender.clone()
+    Transfer {
+        id: id.clone(),
+        manifest: manifest.clone(),
+        status: STATUS_PENDING,
+        received: [],
+        received_bytes: 0,
+        created_ms: now_ms,
+        updated_ms: now_ms,
+        completed_ms: 0,
+        path: "",
+        part_path: "",
+        download_token: download_token.clone(),
+        error: "",
+        sender,
+        direction: direction.clone(),
+    }
+}
+
+/// Collision-free destination for `name` under `receive_dir`: `name`, then
+/// `stem (1).ext`, `stem (2).ext`, ...
+pub fn unique_dest(receive_dir: str, name: str) -> str needs { std.sys.Fs } {
+    let first = std.path.join(receive_dir, name)
+    let exists = std.sys.Fs.exists(first) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return first
+    }
+    let dot: u64 = name.len()
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == '.' {
+            dot = i
+        }
+        i += 1
+    }
+    let stem: str = name.clone()
+    let ext: str = ""
+    if dot > 0 && dot < name.len() {
+        stem = name[0..dot].clone()
+        ext = name[dot..name.len()].clone()
+    }
+    let n: u64 = 1
+    while n < 100000 {
+        let cand = std.path.join(receive_dir, "${stem} (${n})${ext}")
+        let e = std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => false }
+        if !e {
+            return cand
+        }
+        n += 1
+    }
+    std.path.join(receive_dir, "${stem} (${n})${ext}")
+}
+
+/// Result of offering one chunk to `store_chunk`.
+pub struct ChunkOutcome {
+    pub ok: bool,
+    pub status: u16,
+    pub error_code: str,
+    pub message: str,
+    pub duplicate: bool,
+    pub complete: bool,
+}
+
+fn chunk_fail(status: u16, code: str, message: str) -> ChunkOutcome {
+    ChunkOutcome { ok: false, status, error_code: code.clone(), message: message.clone(), duplicate: false, complete: false }
+}
+
+/// Receiver step: validates chunk `index` against the manifest, writes it at
+/// its offset in the partial file and records it. Idempotent for chunks that
+/// already landed. `complete` is true once every chunk has landed (the caller
+/// then runs `finalize_transfer`).
+pub fn store_chunk(mut t: Transfer, index: u64, bytes: [u8], now_ms: u64) -> ChunkOutcome needs { std.sys.Fs } {
+    if index >= t.manifest.chunks {
+        return chunk_fail(400, ERR_CHUNK_OUT_OF_RANGE, "chunk index ${index} is out of range (chunks=${t.manifest.chunks})")
+    }
+    let expected: u64 = chunk_len(t.manifest.size, t.manifest.chunk_size, index)
+    if bytes.len != expected {
+        return chunk_fail(400, ERR_CHUNK_SIZE_MISMATCH, "chunk ${index} must be ${expected} bytes, got ${bytes.len}")
+    }
+    if received_contains(t, index) {
+        return ChunkOutcome { ok: true, status: 200, error_code: "", message: "", duplicate: true, complete: t.status == STATUS_COMPLETE }
+    }
+    if !verify_chunk(t.manifest, index, bytes) {
+        return chunk_fail(422, ERR_CHUNK_HASH_MISMATCH, "chunk ${index} BLAKE3 mismatch (expected ${t.manifest.chunk_hashes[index]})")
+    }
+    let fd = std.sys.Fs.open(t.part_path, std.sys.OpenHow.ReadWriteCreate) catch { std.sys.IoError { .. } => return chunk_fail(500, ERR_INTERNAL, "cannot open part file for transfer ${t.id}") }
+    let written = std.sys.Fs.write_at(fd, index * t.manifest.chunk_size, bytes) catch { std.sys.IoError { .. } => { std.sys.Fs.close_quiet(move fd); return chunk_fail(500, ERR_INTERNAL, "cannot write chunk ${index}") } }
+    std.sys.Fs.close_quiet(move fd)
+    if written != expected {
+        return chunk_fail(500, ERR_INTERNAL, "short write for chunk ${index}")
+    }
+    t.received.push(index)
+    std.Vec.sort_u64(mut t.received)
+    t.received_bytes += expected
+    t.updated_ms = now_ms
+    if t.status == STATUS_ACCEPTED {
+        t.status = STATUS_RECEIVING
+    }
+    let complete: bool = t.received.len() == t.manifest.chunks
+    ChunkOutcome { ok: true, status: 200, error_code: "", message: "", duplicate: false, complete }
+}
+
+/// Receiver step: verifies the whole partial file against `manifest.hash`,
+/// moves it to a collision-free name in `receive_dir` and marks `t` complete.
+/// On mismatch the partial file is removed and `t` becomes `failed`.
+pub fn finalize_transfer(mut t: Transfer, receive_dir: str, now_ms: u64) -> bool needs { std.sys.Fs } {
+    let actual_opt = hash_file(t.part_path)
+    if actual_opt is .None {
+        t.status = STATUS_FAILED
+        t.error = ERR_INTERNAL
+        t.updated_ms = now_ms
+        return false
+    }
+    let actual: str = actual_opt ?? return false
+    if actual != t.manifest.hash {
+        t.status = STATUS_FAILED
+        t.error = ERR_FILE_HASH_MISMATCH
+        t.updated_ms = now_ms
+        std.sys.Fs.remove(t.part_path) catch { std.sys.IoError { .. } => () }
+        return false
+    }
+    let dest = unique_dest(receive_dir, t.manifest.name)
+    let rename_ok: bool = try { std.sys.Fs.rename(t.part_path, dest)?; true } catch { std.sys.IoError { .. } => false }
+    if !rename_ok {
+        let copy_ok: bool = try { let _ = std.sys.Fs.copy_file(t.part_path, dest)?; true } catch { std.sys.IoError { .. } => false }
+        if !copy_ok {
+            t.status = STATUS_FAILED
+            t.error = ERR_INTERNAL
+            t.updated_ms = now_ms
+            return false
+        }
+        std.sys.Fs.remove(t.part_path) catch { std.sys.IoError { .. } => () }
+    }
+    t.path = dest
+    t.status = STATUS_COMPLETE
+    t.error = ""
+    t.completed_ms = now_ms
+    t.updated_ms = now_ms
+    true
+}
+
+/// Sender configuration for `send_file`.
+pub struct SendOptions {
+    pub url: str,
+    pub token: str,
+    pub sender: str,
+}
+
+/// Outcome of `send_file`.
+pub struct SendResult {
+    pub ok: bool,
+    pub id: str,
+    pub hash: str,
+    pub size: u64,
+    pub chunks: u64,
+    pub uploaded_chunks: u64,
+    pub skipped_chunks: u64,
+    pub dedup: bool,
+    pub message: str,
+}
+
+fn send_fail(message: str) -> SendResult {
+    SendResult { ok: false, id: "", hash: "", size: 0, chunks: 0, uploaded_chunks: 0, skipped_chunks: 0, dedup: false, message: message.clone() }
+}
+
+fn error_message_from(status: u16, body: str) -> str {
+    let parsed: Option<ErrorBody> = try { .Some(std.json.decode<ErrorBody>(body)?) } catch { std.json.Bad { .. } => .None }
+    if parsed is .Some(e) {
+        return "HTTP ${status} ${e.error}: ${e.message}"
+    }
+    "HTTP ${status}"
+}
+
+fn contains_u64(v: Vec<u64>, x: u64) -> bool {
+    for i in 0..v.len() {
+        if v[i] == x {
+            return true
+        }
+    }
+    false
+}
+
+/// Sender state machine: reads `path`, builds the manifest, offers it to the
+/// daemon at `opts.url`, uploads every chunk the server does not already hold
+/// (resume) and reports the outcome. A completed transfer with the same
+/// content hash short-circuits as a dedup hit.
+pub fn send_file(opts: SendOptions, path: str, name: str) -> SendResult needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return send_fail("cannot read '${path}'") }
+    let now_ms: u64 = std.time.wall_ns().to_u64() / 1_000_000
+    let manifest = build_manifest(name.clone(), data[0..data.len()], opts.sender.clone(), now_ms)
+    let offer = Offer { protocol: PROTOCOL_VERSION, manifest: manifest.clone() }
+    let offer_json = std.json.encode(offer)
+    let req0 = http.ClientRequest.post("${opts.url}/api/offer").with_bearer(opts.token) catch { _ => return send_fail("invalid pairing token for Authorization header") }
+    let req = req0.with_json_body(offer_json)
+    let resp = http.Client.execute(req) catch { _ => return send_fail("cannot reach ${opts.url}") }
+    let status: u16 = resp.status
+    let body_text: str = resp.text() catch { _ => "" }
+    if status != 200 && status != 201 {
+        return send_fail(error_message_from(status, body_text))
+    }
+    let parsed: Option<OfferResponse> = try { .Some(std.json.decode<OfferResponse>(body_text)?) } catch { std.json.Bad { .. } => .None }
+    if parsed is .None {
+        return send_fail("malformed offer response from server")
+    }
+    let or: OfferResponse = parsed ?? return send_fail("malformed offer response from server")
+    if or.status == STATUS_REJECTED {
+        return send_fail("offer was rejected by the receiver")
+    }
+    if or.status == STATUS_FAILED {
+        return send_fail("transfer failed on the receiver")
+    }
+    if or.status == STATUS_COMPLETE {
+        return SendResult { ok: true, id: or.id.clone(), hash: manifest.hash.clone(), size: manifest.size, chunks: manifest.chunks, uploaded_chunks: 0, skipped_chunks: manifest.chunks, dedup: or.dedup, message: "" }
+    }
+    let uploaded: u64 = 0
+    let skipped: u64 = 0
+    let i: u64 = 0
+    while i < manifest.chunks {
+        if contains_u64(or.received_chunks, i) {
+            skipped += 1
+        } else {
+            let chunk = chunk_bytes(data[0..data.len()], i)
+            let url = "${opts.url}/api/upload/${or.id}?chunk=${i}"
+            let creq0 = http.ClientRequest.post(url).with_bearer(opts.token) catch { _ => return send_fail("invalid pairing token for Authorization header") }
+            let creq = creq0.with_bytes_body(chunk)
+            let cresp = http.Client.execute(creq) catch { _ => return send_fail("cannot reach ${opts.url} while uploading chunk ${i}") }
+            let cstatus: u16 = cresp.status
+            let cbody: str = cresp.text() catch { _ => "" }
+            if cstatus != 200 {
+                return send_fail("chunk ${i}/${manifest.chunks}: ${error_message_from(cstatus, cbody)}")
+            }
+            uploaded += 1
+        }
+        i += 1
+    }
+    SendResult { ok: true, id: or.id.clone(), hash: manifest.hash.clone(), size: manifest.size, chunks: manifest.chunks, uploaded_chunks: uploaded, skipped_chunks: skipped, dedup: false, message: "" }
+}

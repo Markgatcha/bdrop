@@ -1,0 +1,514 @@
+# bdrop protocol — version 1
+
+Status: **v0.1.0 skeleton**. This document is the shared contract for every
+bdrop seam (S1–S7). The JSON shapes, endpoints, error codes and the BLAKE3
+Merkle layout below are what the skeleton implements and what later seams
+extend without breaking.
+
+- Protocol version: `1` (`PROTOCOL_VERSION` in `protocol.blood`)
+- Default port: `7717`
+- Chunk size: `4 MiB` (`4 194 304` bytes)
+- Hash: BLAKE3, 256-bit, lowercase hex (`64` characters)
+- Encoding: JSON (UTF-8) for control messages, raw bytes for chunk bodies and
+  downloads
+
+## 1. Transport
+
+| | v0.1.0 skeleton | v0.1.0 target (S1) |
+|---|---|---|
+| Scheme | `http://` (plain) | `https://` TLS 1.3, self-signed cert, fingerprint in QR/CLI |
+| HTTP | HTTP/1.1 | HTTP/2 (ALPN `h2`) |
+| Bind | `127.0.0.1:7717` by default (`--host 0.0.0.0` for LAN) | same, TLS on by default, no plaintext fallback |
+| Events | `GET /api/events?since=<seq>` poll | SSE or WebSocket stream of the same event objects |
+
+The skeleton deliberately runs plain HTTP on loopback so the CLI and the web
+UI can be exercised before TLS lands; `GET /api/info` reports `"tls": false`
+and an empty `fingerprint`. S1 flips `tls` to `true`, adds the certificate
+fingerprint, and keeps every JSON shape below unchanged. Clients must treat
+`tls`/`fingerprint` as informational and must not downgrade silently once TLS
+is required.
+
+Request bodies:
+
+- JSON endpoints: `Content-Type: application/json`, UTF-8.
+- Chunk uploads: `Content-Type: application/octet-stream`, raw chunk bytes.
+- Server body limit: 64 MiB per request (a 4 MiB chunk plus framing fits with
+  room for large manifests).
+
+## 2. Authentication
+
+Two independent tokens, both random and both required:
+
+### 2.1 Pairing token (uploads and control)
+
+On first run the daemon generates and persists `<state_dir>/pairing.json`:
+
+```json
+{ "pin": "123456", "token": "0123456789abcdef0123456789abcdef", "created_ms": 1798258294712 }
+```
+
+- `pin` — 6 decimal digits, shown on the daemon console and by `bdrop info`.
+- `token` — 32 lowercase hex characters (128 bits), embedded in the QR URL
+  (`bdrop://<host>:<port>/?fp=<fingerprint>&t=<token>`).
+
+Every control endpoint except `GET /api/info` and the static web assets
+requires the pairing token as either the PIN or the QR token:
+
+```
+Authorization: Bearer <pin-or-token>
+```
+
+Missing or wrong token → `401 unauthorized` with
+`WWW-Authenticate: Bearer realm="bdrop"`. Comparison is constant-time
+(`ct_eq`). The token never travels in a request body or query string.
+
+### 2.2 Per-session download token
+
+Each transfer gets its own `download_token` (32 lowercase hex characters,
+128 bits) when the offer is created. It is returned to the uploader in the
+`POST /api/offer` response and to paired clients in `GET /api/transfers` /
+`GET /api/transfers/{id}`.
+
+`GET /api/download/{id}` requires that token, as `?token=<download_token>` or
+`Authorization: Bearer <download_token>`:
+
+- missing token → `401 unauthorized`
+- wrong token → `403 forbidden`
+- pairing tokens are **not** accepted for downloads
+
+The web UI builds download links as
+`/api/download/{id}?token=<download_token>`.
+
+## 3. Data model
+
+### 3.1 Manifest
+
+```json
+{
+  "protocol": 1,
+  "name": "holiday.mp4",
+  "size": 10485883,
+  "mime": "video/mp4",
+  "chunk_size": 4194304,
+  "chunks": 3,
+  "hash": "af96a62c64d6dd4738c4ede40843376db08bb82b7c4d49e5dbbed67d19b2f3dc",
+  "tree_root": "…64 hex…",
+  "chunk_hashes": ["…64 hex…", "…64 hex…", "…64 hex…"],
+  "compression": "none",
+  "original_size": 10485883,
+  "sender": "Marks-laptop",
+  "created_ms": 1798258294712
+}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `protocol` | u64 | Must be `1`. |
+| `name` | str | Leaf file name only (no path). Validated by `sanitize_name`: 1–255 bytes, no `/ \ : * ? " < > \|`, no control bytes, not `.`/`..`, no trailing dot or space, not a Windows reserved device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`). |
+| `size` | u64 | File length in bytes (`0` allowed). Max `4 TiB` (`MAX_FILE_BYTES`). |
+| `mime` | str | Best-effort type from the extension; `application/octet-stream` when unknown. |
+| `chunk_size` | u64 | Must be `4 194 304` (4 MiB). |
+| `chunks` | u64 | `ceil(size / chunk_size)`; `0` for an empty file. |
+| `hash` | str | BLAKE3 of the whole file (identical to `b3sum <file>`). |
+| `tree_root` | str | BLAKE3 Merkle root over `chunk_hashes` (see 3.2). |
+| `chunk_hashes` | [str] | BLAKE3 of each chunk in order; length must equal `chunks`. |
+| `compression` | str | `"none"` in the skeleton. `"zstd"` and `"jxl"` are reserved for S3 and always describe the original bytes via `hash`/`original_size`. |
+| `original_size` | u64 | Must equal `size` when `compression == "none"`. |
+| `sender` | str | Sender device name (informational). |
+| `created_ms` | u64 | Sender wall clock, milliseconds since the Unix epoch. |
+
+### 3.2 Chunking and the BLAKE3 Merkle tree
+
+For a file of `size` bytes with `chunk_size = 4 MiB`:
+
+- `chunks = ceil(size / chunk_size)` (`0` for an empty file).
+- Chunk `i` covers `[i * chunk_size, min(size, (i + 1) * chunk_size))`.
+  Every chunk except the last is exactly `chunk_size` bytes; the last is
+  `size - (chunks - 1) * chunk_size` bytes.
+- **Leaves:** `chunk_hashes[i] = hex(BLAKE3(chunk_i))`.
+- **Merkle root:** `tree_root = hex(BLAKE3(chunk_hashes[0] || … || chunk_hashes[n-1]))`
+  where each leaf contributes its raw 32 bytes (not its hex text). For an
+  empty file (`chunks == 0`) the root is `BLAKE3("")` =
+  `af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262`.
+- **File identity:** `hash = hex(BLAKE3(file))`, the same digest `b3sum`
+  prints. For an empty file `hash == tree_root == BLAKE3("")`.
+
+The server checks `tree_root` against `chunk_hashes` when it receives an
+offer (`400 manifest_mismatch` on disagreement), checks every chunk against
+its leaf (`422 chunk_hash_mismatch`), and checks the assembled file against
+`hash` before publishing it (`422 file_hash_mismatch`).
+
+### 3.3 Transfer states
+
+```
+pending ──accept──▶ accepted ──first chunk──▶ receiving ──last chunk──▶ complete
+   │                   │                          │
+   └────reject─────────┴──────────reject──────────┴──▶ rejected
+                       │                          │
+                       └──────hash mismatch───────┴──▶ failed
+```
+
+- `pending` — offer received, waiting for a human/CLI accept
+  (`--manual-accept`). With auto-accept (default) offers start `accepted`.
+- `accepted` — uploads allowed.
+- `receiving` — at least one chunk stored.
+- `complete` — all chunks stored, `hash` verified, file published in the
+  receive directory.
+- `rejected` — refused by the receiver; uploads answer `409 transfer_rejected`.
+- `failed` — verification or IO failure; uploads answer `409 transfer_failed`.
+
+## 4. Endpoints
+
+All JSON responses carry `"protocol": 1`. Errors use the `ErrorBody` shape:
+
+```json
+{ "protocol": 1, "error": "unauthorized", "message": "pairing token required (Authorization: Bearer <PIN or QR token>)", "status": 401 }
+```
+
+### 4.1 `GET /api/info` — no auth
+
+Server identity and capabilities.
+
+```json
+{
+  "protocol": 1,
+  "name": "bdrop",
+  "version": "0.1.0",
+  "device": "Marks-laptop",
+  "port": 7717,
+  "chunk_size": 4194304,
+  "pairing_required": true,
+  "pin_length": 6,
+  "tls": false,
+  "fingerprint": "",
+  "receive_dir": "C:/Users/marki/.bdrop/received",
+  "auto_accept": true,
+  "started_ms": 1798258294712,
+  "transfers": 5
+}
+```
+
+### 4.2 `POST /api/offer` — pairing token
+
+Registers a manifest and creates (or resumes) a transfer.
+
+Request body (`Offer`):
+
+```json
+{ "protocol": 1, "manifest": { … } }
+```
+
+Response `201` (new transfer) or `200` (resumed or deduplicated)
+(`OfferResponse`):
+
+```json
+{
+  "protocol": 1,
+  "id": "e6042ae295357b52",
+  "status": "accepted",
+  "dedup": false,
+  "received_chunks": [],
+  "missing_chunks": [0, 1, 2],
+  "upload_url": "/api/upload/e6042ae295357b52",
+  "download_url": "/api/download/e6042ae295357b52",
+  "download_token": "eb822e69…32 hex…"
+}
+```
+
+Semantics:
+
+1. Validate `protocol`, the manifest (`validate_manifest`) and
+   `tree_root == tree_root_of(chunk_hashes)`.
+2. **Dedup:** if a `complete` transfer with the same `hash`, `size` and
+   `chunk_size` exists, answer `200` with `status: "complete"`,
+   `dedup: true`, `missing_chunks: []` and the existing `id`. The sender is
+   done.
+3. **Resume:** if a `pending`/`accepted`/`receiving` transfer with the same
+   `hash`, `size` and `chunk_size` exists, reuse it: answer `200` with its
+   `id`, `received_chunks` and `missing_chunks`. The sender uploads only the
+   missing chunks.
+4. Otherwise create a new transfer: random 16-hex `id`, random 32-hex
+   `download_token`, partial file `<state_dir>/parts/<id>.part`. With
+   auto-accept the status is `accepted`, else `pending`.
+5. An empty file (`chunks == 0`) is finalized immediately: the response has
+   `status: "complete"`.
+
+Errors: `400 malformed_payload`, `400 unsupported_protocol`,
+`400 invalid_name`, `400 invalid_manifest`, `400 unsupported_compression`,
+`400 manifest_mismatch`, `401 unauthorized`.
+
+### 4.3 `POST /api/upload/{id}` — pairing token
+
+Uploads one chunk. The chunk index comes from `?chunk=<n>` or the
+`X-Bdrop-Chunk: <n>` header (query wins). Body is the raw chunk bytes
+(`application/octet-stream`).
+
+Response `200` (`ChunkAck`):
+
+```json
+{
+  "protocol": 1,
+  "id": "e6042ae295357b52",
+  "chunk": 0,
+  "size": 4194304,
+  "hash": "…chunk leaf…",
+  "duplicate": false,
+  "received": 1,
+  "chunks": 3,
+  "complete": false,
+  "status": "receiving"
+}
+```
+
+Semantics:
+
+1. `id` must be 16 lowercase hex and known (`404 not_found`).
+2. Status must be `accepted` or `receiving`:
+   - `pending` → `409 transfer_not_accepted`
+   - `complete` → `409 transfer_complete`
+   - `rejected` → `409 transfer_rejected`
+   - `failed` → `409 transfer_failed`
+3. Chunk index must parse and be `< chunks` (`400 bad_request`,
+   `400 chunk_out_of_range`).
+4. Body length must equal the chunk's expected length
+   (`400 chunk_size_mismatch`).
+5. **Idempotent:** a chunk already received answers `200` with
+   `duplicate: true` and the current counters.
+6. BLAKE3 of the body must equal `chunk_hashes[index]`
+   (`422 chunk_hash_mismatch`); nothing is stored on mismatch.
+7. The chunk is written at offset `index * chunk_size` in the partial file
+   and recorded; the transfer moves to `receiving`.
+8. When the last missing chunk lands, the server hashes the partial file,
+   compares it with `manifest.hash`, and:
+   - match → moves the file into the receive directory under a
+     collision-free name (`name`, `stem (1).ext`, …), status `complete`,
+     `complete: true` in the ack;
+   - mismatch → status `failed`, partial file removed,
+     `422 file_hash_mismatch`.
+
+Errors: `400 bad_request`, `400 chunk_out_of_range`,
+`400 chunk_size_mismatch`, `401 unauthorized`, `404 not_found`,
+`409 transfer_not_accepted`, `409 transfer_complete`, `409 transfer_rejected`,
+`409 transfer_failed`, `422 chunk_hash_mismatch`, `422 file_hash_mismatch`,
+`500 internal`.
+
+### 4.4 `GET /api/download/{id}` — download token
+
+Returns the stored file of a `complete` transfer.
+
+- Auth: `?token=<download_token>` or `Authorization: Bearer <download_token>`.
+  Missing → `401 unauthorized`; wrong → `403 forbidden`.
+- Not complete → `409 transfer_not_complete`.
+- Stored file missing on disk → `404 not_found`.
+- Success `200`: body is the file bytes,
+  `Content-Type: application/octet-stream`,
+  `Content-Length: <size>`,
+  `Content-Disposition: attachment; filename="<name>"`,
+  `X-Bdrop-Hash: <manifest.hash>`.
+
+Range requests are reserved for v0.1.0 (S1); the skeleton always returns the
+whole file.
+
+### 4.5 `GET /api/events?since=<seq>&limit=<n>` — pairing token
+
+Returns the progress events with `seq > since` in order (`EventsResponse`).
+`limit` defaults to `200`, clamped to `1..1000` (0 or out-of-range → 200).
+The in-memory log keeps the most recent 2000 events.
+
+```json
+{
+  "protocol": 1,
+  "events": [
+    {
+      "seq": 4,
+      "kind": "transfer.completed",
+      "id": "e6042ae295357b52",
+      "ts_ms": 1798258295000,
+      "name": "rand10.bin",
+      "size": 10485883,
+      "hash": "af96a62c…",
+      "chunks": 3,
+      "received_chunks": 3,
+      "received_bytes": 10485883,
+      "status": "complete",
+      "message": "stored as C:/Users/marki/.bdrop/received/rand10.bin"
+    }
+  ],
+  "next": 4,
+  "latest": 16
+}
+```
+
+Event kinds: `transfer.offered`, `transfer.accepted`, `transfer.progress`,
+`transfer.completed`, `transfer.failed`, `transfer.rejected`.
+
+Polling: start with `since=0`, then pass the previous `next` as `since`.
+`next` equals the last returned `seq` (or `since` when nothing is new);
+`latest` is the newest sequence number the server has. S1 replaces the poll
+with an SSE/WebSocket stream carrying the same `Event` objects; `since`
+remains the resume cursor.
+
+### 4.6 `GET /api/transfers` — pairing token
+
+```json
+{ "protocol": 1, "transfers": [ TransferInfo, … ] }
+```
+
+`TransferInfo`:
+
+```json
+{
+  "protocol": 1,
+  "id": "e6042ae295357b52",
+  "name": "rand10.bin",
+  "size": 10485883,
+  "mime": "application/octet-stream",
+  "hash": "af96a62c…",
+  "chunk_size": 4194304,
+  "chunks": 3,
+  "received_chunks": [0, 1, 2],
+  "missing_chunks": [],
+  "received_bytes": 10485883,
+  "status": "complete",
+  "direction": "in",
+  "sender": "Marks-laptop",
+  "created_ms": 1798258294712,
+  "updated_ms": 1798258295000,
+  "completed_ms": 1798258295000,
+  "path": "C:/Users/marki/.bdrop/received/rand10.bin",
+  "download_token": "eb822e69…",
+  "error": ""
+}
+```
+
+`error` is `""` unless `status == "failed"`, where it holds the error code
+(`file_hash_mismatch`, `internal`).
+
+### 4.7 `GET /api/transfers/{id}` — pairing token
+
+Returns one `TransferInfo` (`404 not_found` for unknown or malformed ids).
+This is the resume-status endpoint: `received_chunks` / `missing_chunks`
+tell a sender exactly what is left.
+
+### 4.8 `POST /api/accept/{id}` — pairing token
+
+Moves a `pending` transfer to `accepted` and returns its `TransferInfo`.
+Idempotent for `accepted`/`receiving`/`complete`. `409 conflict` for
+`rejected`/`failed`. `404 not_found` for unknown ids.
+
+### 4.9 `POST /api/reject/{id}` — pairing token
+
+Moves a `pending`/`accepted`/`receiving` transfer to `rejected`, removes its
+partial file and returns its `TransferInfo`. Idempotent for `rejected`.
+`409 conflict` for `complete`/`failed`.
+
+### 4.10 Static web UI — no auth
+
+| Path | File | Content-Type |
+|---|---|---|
+| `GET /` | `<web_dir>/index.html` | `text/html; charset=utf-8` |
+| `GET /app.js` | `<web_dir>/app.js` | `text/javascript; charset=utf-8` |
+| `GET /style.css` | `<web_dir>/style.css` | `text/css; charset=utf-8` |
+
+If `<web_dir>/index.html` is missing, `/` answers `200` with a small fallback
+page explaining where to put the web files. The web UI pairs by storing the
+PIN/QR token in `localStorage` and sending it as `Authorization: Bearer` on
+every `/api/*` call.
+
+## 5. Resume semantics
+
+Resume is keyed by content identity (`hash`, `size`, `chunk_size`):
+
+1. The sender builds the manifest and calls `POST /api/offer`.
+2. The server answers with `received_chunks` and `missing_chunks` for the
+   existing transfer (or `status: "complete"` + `dedup: true` when the file
+   is already stored).
+3. The sender uploads only `missing_chunks`, in any order, one
+   `POST /api/upload/{id}?chunk=<i>` per chunk.
+4. Re-uploading a received chunk is a no-op (`duplicate: true`), so a sender
+   that lost track can safely retry.
+5. A chunk that fails verification is not recorded; the sender retries it.
+6. After a daemon restart, `<state_dir>/transfers.json` restores the transfer
+   table and `<state_dir>/parts/<id>.part` keeps the received bytes, so
+   resume keeps working across restarts.
+
+The skeleton uploads chunks sequentially. S2 parallelizes the same requests
+over multiple streams/connections; nothing in the wire contract changes.
+
+## 6. Pairing token flow
+
+1. `bdrop serve` loads `<state_dir>/pairing.json` or generates a fresh
+   `pin` (6 digits) and `token` (32 hex) and writes it atomically. It prints
+   both on startup; `bdrop info` prints them again.
+2. The QR payload is
+   `bdrop://<host>:<port>/?fp=<fingerprint>&t=<pairing_token>`
+   (`fp` omitted while TLS is off, `t` omitted only if pairing is disabled).
+   The web UI accepts the token from `?t=` or `#pair=` and stores it in
+   `localStorage`.
+3. Clients send `Authorization: Bearer <pin-or-token>` on every control
+   request. `bdrop send` resolves the token from `--token`, then
+   `BDROP_TOKEN`, then `<state_dir>/pairing.json` (so a send on the daemon
+   machine works without flags).
+4. The server compares in constant time and answers `401 unauthorized` on
+   mismatch.
+5. S4 adds PIN rotation/expiry and the TLS certificate fingerprint in `fp`.
+
+## 7. Error codes
+
+| Code | HTTP | When |
+|---|---|---|
+| `bad_request` | 400 | Missing/invalid chunk index or malformed query. |
+| `malformed_payload` | 400 | Body is not a valid `Offer` JSON document. |
+| `unsupported_protocol` | 400 | `protocol` is not `1`. |
+| `invalid_name` | 400 | File name fails `sanitize_name` (traversal, reserved, control bytes…). |
+| `invalid_manifest` | 400 | Chunk size, counts, hash format or `original_size` inconsistent. |
+| `unsupported_compression` | 400 | `compression` is not `"none"` in this build. |
+| `manifest_mismatch` | 400 | `tree_root` does not match `chunk_hashes`. |
+| `unauthorized` | 401 | Missing or wrong pairing token, or missing download token. |
+| `forbidden` | 403 | Download token does not match the transfer. |
+| `not_found` | 404 | Unknown transfer id, route, or stored file missing. |
+| `method_not_allowed` | 405 | Wrong HTTP method for a known path (router). |
+| `transfer_not_accepted` | 409 | Upload to a `pending` offer. |
+| `transfer_complete` | 409 | Upload to a `complete` transfer. |
+| `transfer_rejected` | 409 | Upload to a `rejected` transfer. |
+| `transfer_failed` | 409 | Upload to a `failed` transfer. |
+| `transfer_not_complete` | 409 | Download before the transfer is complete. |
+| `conflict` | 409 | Accept/reject in a state that does not allow it. |
+| `chunk_out_of_range` | 400 | Chunk index ≥ `chunks`. |
+| `chunk_size_mismatch` | 400 | Chunk body length ≠ expected chunk length. |
+| `chunk_hash_mismatch` | 422 | Chunk BLAKE3 ≠ `chunk_hashes[index]`. |
+| `file_hash_mismatch` | 422 | Assembled file BLAKE3 ≠ `manifest.hash`. |
+| `internal` | 500 | IO or entropy failure on the server. |
+
+## 8. Security notes
+
+- **Path traversal:** the receive path is always
+  `receive_dir / sanitize_name(manifest.name)`; names with separators,
+  drive/ADS colons, `..`, control bytes, trailing dots/spaces or Windows
+  device names are rejected at offer time. Collisions get a ` (n)` suffix,
+  never an overwrite.
+- **Uploads** require the pairing token; **downloads** require the
+  per-session token; tokens are compared in constant time.
+- **Integrity:** every chunk is verified against its Merkle leaf before it is
+  stored, and the assembled file is verified against `hash` before it is
+  published. A failed file is removed, never published.
+- **Partial files** live under `<state_dir>/parts/` and are never served.
+- TLS 1.3 with a self-signed certificate (fingerprint shown in QR/CLI) is
+  required for the v0.1.0 release; the skeleton's plain HTTP is loopback-only
+  by default and reports `"tls": false`.
+
+## 9. Versioning and seam roadmap
+
+`protocol` is `1` for all of v0.1.0. Additive fields are allowed within
+version 1 (clients ignore unknown fields); breaking changes bump the version
+and the server answers `400 unsupported_protocol` for other values.
+
+| Seam | Adds without breaking v1 |
+|---|---|
+| S1 Transport | TLS 1.3 + HTTP/2 listener, SSE/WebSocket `/api/events`, `Range` downloads, `tls: true` + `fingerprint` in `/api/info`. |
+| S2 Transfer engine | Parallel chunk streams, pipelining, backpressure; same endpoints and acks. |
+| S3 Compression | `compression: "zstd"` per-chunk frames and `"jxl"` lossless JPEG recompression; `hash`/`original_size` keep covering the original bytes. |
+| S4 Discovery & pairing | mDNS `_bdrop._tcp.local`, QR rendering, PIN rotation/expiry, cert fingerprint in `fp`. |
+| S5 Web UI | Richer UI over the same API; QR pairing link. |
+| S6 CLI & store | `bdrop receive`, `bdrop discover`, journaled history. |
+| S7 Bench & tests | Harness and results; no protocol change. |

@@ -1,0 +1,684 @@
+namespace bdrop
+
+// Transport seam (S1): HTTP/2 + TLS server/client, WebSocket/SSE events.
+//
+// The skeleton runs a plain HTTP/1.1 server (`pkg/http` App layer) on the
+// configured IPv4 address with the JSON API documented in docs/PROTOCOL.md
+// and a poll-based `/api/events` log. S1 upgrades the listener to TLS 1.3 +
+// HTTP/2 and `/api/events` to SSE/WebSocket without changing the JSON shapes.
+
+/// Everything the daemon needs to start.
+pub struct ServerConfig {
+    pub port: u16,
+    pub host: str,
+    pub receive_dir: str,
+    pub state_dir: str,
+    pub web_dir: str,
+    pub device: str,
+    pub auto_accept: bool,
+    pub pairing: Pairing,
+}
+
+/// In-memory daemon state guarded by one mutex.
+pub struct ServerState {
+    pub cfg: ServerConfig,
+    pub started_ms: u64,
+    pub transfers: Vec<Transfer>,
+    pub events: Vec<Event>,
+    pub next_seq: u64,
+}
+
+/// Parses a dotted-quad IPv4 address into host byte order (the form
+/// `http.ServeOptions.addr` expects: `127.0.0.1` -> 2130706433, `0.0.0.0` -> 0).
+pub fn parse_ipv4(s: str) -> Option<u32> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= s.len() {
+        let at_end: bool = i == s.len()
+        let c: u8 = if at_end { '.' } else { s.byte(i) }
+        if c == '.' {
+            parts.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if parts.len() != 4 {
+        return .None
+    }
+    let v: u32 = 0
+    for p in 0..4 {
+        let part: str = parts[p].clone()
+        if part.is_empty() || part.len() > 3 {
+            return .None
+        }
+        let n_opt: Option<u64> = try { .Some(std.num.parse_u64(part)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        if n_opt is .None {
+            return .None
+        }
+        let n: u64 = n_opt ?? return .None
+        if n > 255 {
+            return .None
+        }
+        v = (v << 8) | n.to_u32()
+    }
+    .Some(v)
+}
+
+fn percent_decode(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        let step: u64 = 1
+        let decoded: bool = false
+        if b == '%' && i + 2 < s.len() {
+            let hi = hex_val(s.byte(i + 1))
+            let lo = hex_val(s.byte(i + 2))
+            if hi is .Some(h) {
+                if lo is .Some(l) {
+                    let v: u8 = (h << 4) | l
+                    if v < 128u8 {
+                        std.text.push_byte(mut out, v)
+                    } else {
+                        std.text.push_byte(mut out, '?')
+                    }
+                    step = 3
+                    decoded = true
+                }
+            }
+        }
+        if !decoded {
+            if b == '+' {
+                std.text.push_byte(mut out, ' ')
+            } else if b < 128u8 {
+                std.text.push_byte(mut out, b)
+            } else {
+                std.text.push_byte(mut out, '?')
+            }
+        }
+        i += step
+    }
+    out
+}
+
+/// Value of query parameter `name` in a raw `a=1&b=2` query string.
+fn query_param(query: str, name: str) -> Option<str> {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= query.len() {
+        let at_end: bool = i == query.len()
+        let c: u8 = if at_end { '&' } else { query.byte(i) }
+        if c == '&' {
+            if i > start {
+                let pair: str = query[start..i].clone()
+                let eq: u64 = pair.len()
+                let j: u64 = 0
+                while j < pair.len() {
+                    if pair.byte(j) == '=' {
+                        eq = j
+                        break
+                    }
+                    j += 1
+                }
+                let key: str = pair[0..eq].clone()
+                if key == name {
+                    if eq < pair.len() {
+                        return .Some(percent_decode(pair[eq + 1..pair.len()]))
+                    }
+                    return .Some("")
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    .None
+}
+
+fn error_response(status: u16, code: str, message: str) -> http.Response {
+    let body = error_body(status, code, message)
+    let r = http.Response.json(status, body)
+    if status == 401 {
+        r.with_added_header("WWW-Authenticate", "Bearer realm=\"bdrop\"")
+    } else {
+        r
+    }
+}
+
+fn pairing_ok(cfg: ServerConfig, bearer: Option<str>) -> bool {
+    match bearer {
+        .Some(tok) => check_pairing_token(cfg.pairing, tok),
+        .None => false,
+    }
+}
+
+fn download_token(query: str, bearer: Option<str>) -> Option<str> {
+    let q = query_param(query, "token")
+    if q is .Some(t) {
+        return .Some(t)
+    }
+    bearer.clone()
+}
+
+fn find_transfer(st: ServerState, id: str) -> Option<u64> {
+    for i in 0..st.transfers.len() {
+        if st.transfers[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn replace_transfer(mut st: ServerState, t: Transfer) {
+    let idx_opt = find_transfer(st, t.id)
+    if idx_opt is .Some(idx) {
+        std.Vec.set(mut st.transfers, idx, t.clone()) catch { std.NotFound {} => () }
+    } else {
+        st.transfers.push(t.clone())
+    }
+}
+
+fn push_event(mut st: ServerState, kind: str, t: Transfer, message: str) {
+    let ev = Event {
+        seq: st.next_seq,
+        kind: kind.clone(),
+        id: t.id.clone(),
+        ts_ms: t.updated_ms,
+        name: t.manifest.name.clone(),
+        size: t.manifest.size,
+        hash: t.manifest.hash.clone(),
+        chunks: t.manifest.chunks,
+        received_chunks: t.received.len(),
+        received_bytes: t.received_bytes,
+        status: t.status.clone(),
+        message: message.clone(),
+    }
+    st.next_seq += 1
+    st.events.push(ev)
+    if st.events.len() > 2000 {
+        let keep: Vec<Event> = []
+        let from: u64 = st.events.len() - 1000
+        let i: u64 = from
+        while i < st.events.len() {
+            keep.push(st.events[i].clone())
+            i += 1
+        }
+        st.events = keep
+    }
+}
+
+fn save_state(st: ServerState) needs { std.sys.Fs } {
+    save_store(st.cfg.state_dir, st.transfers.clone())
+}
+
+fn offer_response(t: Transfer, dedup: bool) -> OfferResponse {
+    OfferResponse {
+        protocol: PROTOCOL_VERSION,
+        id: t.id.clone(),
+        status: t.status.clone(),
+        dedup,
+        received_chunks: t.received.clone(),
+        missing_chunks: missing_chunks(t),
+        upload_url: "/api/upload/${t.id}",
+        download_url: "/api/download/${t.id}",
+        download_token: t.download_token.clone(),
+    }
+}
+
+fn chunk_ack(t: Transfer, index: u64, size: u64, duplicate: bool, complete: bool) -> ChunkAck {
+    ChunkAck {
+        protocol: PROTOCOL_VERSION,
+        id: t.id.clone(),
+        chunk: index,
+        size,
+        hash: t.manifest.chunk_hashes[index].clone(),
+        duplicate,
+        received: t.received.len(),
+        chunks: t.manifest.chunks,
+        complete,
+        status: t.status.clone(),
+    }
+}
+
+fn random_hex(nbytes: u64) -> Option<str> needs { std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(nbytes) catch { std.os.Errno { .. } => return .None }
+    .Some(hex_encode(raw))
+}
+
+fn handle_info(st: ServerState) -> http.Response {
+    let info = InfoResponse {
+        protocol: PROTOCOL_VERSION,
+        name: "bdrop",
+        version: VERSION.clone(),
+        device: st.cfg.device.clone(),
+        port: st.cfg.port.to_u64(),
+        chunk_size: CHUNK_SIZE,
+        pairing_required: true,
+        pin_length: PIN_LEN,
+        tls: false,
+        fingerprint: "",
+        receive_dir: st.cfg.receive_dir.clone(),
+        auto_accept: st.cfg.auto_accept,
+        started_ms: st.started_ms,
+        transfers: st.transfers.len(),
+    }
+    http.Response.json(200, info)
+}
+
+fn handle_offer(mut st: ServerState, body: [u8]) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let parsed: Option<Offer> = try { .Some(std.json.decode_bytes<Offer>(body)?) } catch { std.json.Bad { .. } => .None }
+    if parsed is .None {
+        return error_response(400, ERR_MALFORMED_PAYLOAD, "request body is not a valid Offer JSON document")
+    }
+    let offer: Offer = parsed ?? return error_response(400, ERR_MALFORMED_PAYLOAD, "request body is not a valid Offer JSON document")
+    if offer.protocol != PROTOCOL_VERSION {
+        return error_response(400, ERR_UNSUPPORTED_PROTOCOL, "unsupported protocol ${offer.protocol} (expected ${PROTOCOL_VERSION})")
+    }
+    let ve_opt = validate_manifest(offer.manifest)
+    if ve_opt is .Some(ve) {
+        return error_response(400, ve.code, ve.message)
+    }
+    let m: Manifest = offer.manifest
+    if !verify_chunk_hashes(m) {
+        return error_response(400, ERR_MANIFEST_MISMATCH, "tree_root does not match chunk_hashes")
+    }
+    let now: u64 = now_ms()
+    let i: u64 = 0
+    while i < st.transfers.len() {
+        let t: Transfer = st.transfers[i].clone()
+        if t.manifest.hash == m.hash && t.manifest.size == m.size && t.manifest.chunk_size == m.chunk_size {
+            if t.status == STATUS_COMPLETE {
+                return http.Response.json(200, offer_response(t, true))
+            }
+            if t.status == STATUS_PENDING || t.status == STATUS_ACCEPTED || t.status == STATUS_RECEIVING {
+                let t = t
+                if st.cfg.auto_accept && t.status == STATUS_PENDING {
+                    t.status = STATUS_ACCEPTED
+                    t.updated_ms = now
+                    replace_transfer(mut st, t)
+                    push_event(mut st, "transfer.accepted", t, "auto-accepted")
+                    save_state(st)
+                }
+                return http.Response.json(200, offer_response(t, false))
+            }
+        }
+        i += 1
+    }
+    let id_opt = random_hex(TRANSFER_ID_LEN / 2)
+    if id_opt is .None {
+        return error_response(500, ERR_INTERNAL, "cannot generate transfer id")
+    }
+    let id: str = id_opt ?? return error_response(500, ERR_INTERNAL, "cannot generate transfer id")
+    let tok_opt = random_hex(DOWNLOAD_TOKEN_LEN / 2)
+    if tok_opt is .None {
+        return error_response(500, ERR_INTERNAL, "cannot generate download token")
+    }
+    let dtok: str = tok_opt ?? return error_response(500, ERR_INTERNAL, "cannot generate download token")
+    let t = new_transfer(id, m, dtok, now, "in")
+    t.part_path = part_path_for(st.cfg.state_dir, t.id)
+    if st.cfg.auto_accept {
+        t.status = STATUS_ACCEPTED
+    }
+    st.transfers.push(t.clone())
+    push_event(mut st, "transfer.offered", t, "offer received")
+    if st.cfg.auto_accept {
+        push_event(mut st, "transfer.accepted", t, "auto-accepted")
+    }
+    if t.manifest.chunks == 0 {
+        std.sys.Fs.write_atomic(t.part_path, b"") catch { std.sys.IoError { .. } => return error_response(500, ERR_INTERNAL, "cannot create part file") }
+        if finalize_transfer(mut t, st.cfg.receive_dir, now) {
+            replace_transfer(mut st, t)
+            push_event(mut st, "transfer.completed", t, "empty file stored")
+            save_state(st)
+            return http.Response.json(201, offer_response(t, false))
+        }
+        replace_transfer(mut st, t)
+        push_event(mut st, "transfer.failed", t, "empty file verification failed")
+        save_state(st)
+        return error_response(500, ERR_INTERNAL, "empty file verification failed")
+    }
+    save_state(st)
+    http.Response.json(201, offer_response(t, false))
+}
+
+fn handle_upload(mut st: ServerState, id: str, query: str, header_chunk: Option<str>, body: [u8]) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    if !is_valid_transfer_id(id) {
+        return error_response(404, ERR_NOT_FOUND, "transfer '${id}' not found")
+    }
+    let idx_opt = find_transfer(st, id)
+    if idx_opt is .None {
+        return error_response(404, ERR_NOT_FOUND, "transfer '${id}' not found")
+    }
+    let idx: u64 = idx_opt ?? return error_response(404, ERR_NOT_FOUND, "transfer '${id}' not found")
+    let t: Transfer = st.transfers[idx].clone()
+    if t.status == STATUS_COMPLETE {
+        return error_response(409, ERR_TRANSFER_COMPLETE, "transfer '${id}' is already complete")
+    }
+    if t.status == STATUS_REJECTED {
+        return error_response(409, ERR_TRANSFER_REJECTED, "transfer '${id}' was rejected")
+    }
+    if t.status == STATUS_FAILED {
+        return error_response(409, ERR_TRANSFER_FAILED, "transfer '${id}' has failed: ${t.error}")
+    }
+    if t.status == STATUS_PENDING {
+        return error_response(409, ERR_TRANSFER_NOT_ACCEPTED, "transfer '${id}' has not been accepted yet")
+    }
+    let chunk_str_opt: Option<str> = query_param(query, "chunk")
+    let chosen: Option<str> = if chunk_str_opt is .Some(c) { chunk_str_opt } else { header_chunk }
+    if chosen is .None {
+        return error_response(400, ERR_BAD_REQUEST, "missing chunk index (use ?chunk=<n> or X-Bdrop-Chunk)")
+    }
+    let chunk_str: str = chosen ?? return error_response(400, ERR_BAD_REQUEST, "missing chunk index")
+    let index_opt: Option<u64> = try { .Some(std.num.parse_u64(chunk_str)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+    if index_opt is .None {
+        return error_response(400, ERR_BAD_REQUEST, "chunk index '${chunk_str}' is not a non-negative integer")
+    }
+    let index: u64 = index_opt ?? return error_response(400, ERR_BAD_REQUEST, "invalid chunk index")
+    let now: u64 = now_ms()
+    let outcome = store_chunk(mut t, index, body, now)
+    if !outcome.ok {
+        replace_transfer(mut st, t)
+        save_state(st)
+        return error_response(outcome.status, outcome.error_code, outcome.message)
+    }
+    if outcome.duplicate {
+        return http.Response.json(200, chunk_ack(t, index, body.len, true, false))
+    }
+    push_event(mut st, "transfer.progress", t, "")
+    if t.received.len() == t.manifest.chunks {
+        if finalize_transfer(mut t, st.cfg.receive_dir, now) {
+            replace_transfer(mut st, t)
+            push_event(mut st, "transfer.completed", t, "stored as ${t.path}")
+            save_state(st)
+            return http.Response.json(200, chunk_ack(t, index, body.len, false, true))
+        }
+        replace_transfer(mut st, t)
+        push_event(mut st, "transfer.failed", t, "file BLAKE3 mismatch")
+        save_state(st)
+        return error_response(422, ERR_FILE_HASH_MISMATCH, "file BLAKE3 mismatch (expected ${t.manifest.hash})")
+    }
+    replace_transfer(mut st, t)
+    save_state(st)
+    http.Response.json(200, chunk_ack(t, index, body.len, false, false))
+}
+
+fn handle_download(st: ServerState, id: str, token_opt: Option<str>) -> http.Response needs { std.sys.Fs } {
+    if !is_valid_transfer_id(id) {
+        return error_response(404, ERR_NOT_FOUND, "transfer '${id}' not found")
+    }
+    let idx_opt = find_transfer(st, id)
+    if idx_opt is .None {
+        return error_response(404, ERR_NOT_FOUND, "transfer '${id}' not found")
+    }
+    let idx: u64 = idx_opt ?? return error_response(404, ERR_NOT_FOUND, "transfer '${id}' not found")
+    let t: Transfer = st.transfers[idx].clone()
+    if token_opt is .None {
+        return error_response(401, ERR_UNAUTHORIZED, "download token required (?token=<download_token> or Authorization: Bearer)")
+    }
+    let token: str = token_opt ?? return error_response(401, ERR_UNAUTHORIZED, "download token required")
+    if !ct_eq(token, t.download_token) {
+        return error_response(403, ERR_FORBIDDEN, "download token is not valid for this transfer")
+    }
+    if t.status != STATUS_COMPLETE {
+        return error_response(409, ERR_TRANSFER_NOT_COMPLETE, "transfer '${id}' is not complete (status ${t.status})")
+    }
+    let exists = std.sys.Fs.exists(t.path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return error_response(404, ERR_NOT_FOUND, "stored file is missing")
+    }
+    let data = std.sys.Fs.read(t.path) catch { std.sys.IoError { .. } => return error_response(500, ERR_INTERNAL, "cannot read stored file") }
+    let r = http.Response.bytes(200, data)
+    let r = r.with_added_header("Content-Disposition", "attachment; filename=\"${t.manifest.name}\"")
+    r.with_added_header("X-Bdrop-Hash", t.manifest.hash.clone())
+}
+
+fn handle_events(st: ServerState, since: u64, limit: u64) -> http.Response {
+    let out: Vec<Event> = []
+    let i: u64 = 0
+    while i < st.events.len() && out.len() < limit {
+        let ev: Event = st.events[i].clone()
+        if ev.seq > since {
+            out.push(ev)
+        }
+        i += 1
+    }
+    let next: u64 = since
+    if out.len() > 0 {
+        let last: Event = out[out.len() - 1].clone()
+        next = last.seq
+    }
+    let latest: u64 = if st.next_seq > 0 { st.next_seq - 1 } else { 0 }
+    let resp = EventsResponse { protocol: PROTOCOL_VERSION, events: out, next, latest }
+    http.Response.json(200, resp)
+}
+
+fn handle_transfers(st: ServerState) -> http.Response {
+    let list: Vec<TransferInfo> = []
+    for i in 0..st.transfers.len() {
+        let t: Transfer = st.transfers[i].clone()
+        list.push(transfer_info(t))
+    }
+    let resp = TransferListResponse { protocol: PROTOCOL_VERSION, transfers: list }
+    http.Response.json(200, resp)
+}
+
+fn handle_transfer_get(st: ServerState, id: str) -> http.Response {
+    if !is_valid_transfer_id(id) {
+        return error_response(404, ERR_NOT_FOUND, "transfer '${id}' not found")
+    }
+    let idx_opt = find_transfer(st, id)
+    if idx_opt is .None {
+        return error_response(404, ERR_NOT_FOUND, "transfer '${id}' not found")
+    }
+    let idx: u64 = idx_opt ?? return error_response(404, ERR_NOT_FOUND, "transfer '${id}' not found")
+    let t: Transfer = st.transfers[idx].clone()
+    http.Response.json(200, transfer_info(t))
+}
+
+fn handle_accept(mut st: ServerState, id: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    if !is_valid_transfer_id(id) {
+        return error_response(404, ERR_NOT_FOUND, "transfer '${id}' not found")
+    }
+    let idx_opt = find_transfer(st, id)
+    if idx_opt is .None {
+        return error_response(404, ERR_NOT_FOUND, "transfer '${id}' not found")
+    }
+    let idx: u64 = idx_opt ?? return error_response(404, ERR_NOT_FOUND, "transfer '${id}' not found")
+    let t: Transfer = st.transfers[idx].clone()
+    if t.status == STATUS_REJECTED || t.status == STATUS_FAILED {
+        return error_response(409, ERR_CONFLICT, "transfer '${id}' is ${t.status} and cannot be accepted")
+    }
+    if t.status == STATUS_PENDING {
+        t.status = STATUS_ACCEPTED
+        t.updated_ms = now_ms()
+        replace_transfer(mut st, t)
+        push_event(mut st, "transfer.accepted", t, "accepted")
+        save_state(st)
+    }
+    http.Response.json(200, transfer_info(t))
+}
+
+fn handle_reject(mut st: ServerState, id: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    if !is_valid_transfer_id(id) {
+        return error_response(404, ERR_NOT_FOUND, "transfer '${id}' not found")
+    }
+    let idx_opt = find_transfer(st, id)
+    if idx_opt is .None {
+        return error_response(404, ERR_NOT_FOUND, "transfer '${id}' not found")
+    }
+    let idx: u64 = idx_opt ?? return error_response(404, ERR_NOT_FOUND, "transfer '${id}' not found")
+    let t: Transfer = st.transfers[idx].clone()
+    if t.status == STATUS_COMPLETE {
+        return error_response(409, ERR_CONFLICT, "transfer '${id}' is already complete")
+    }
+    if t.status == STATUS_REJECTED {
+        return http.Response.json(200, transfer_info(t))
+    }
+    if t.status == STATUS_FAILED {
+        return error_response(409, ERR_CONFLICT, "transfer '${id}' has failed and cannot be rejected")
+    }
+    t.status = STATUS_REJECTED
+    t.updated_ms = now_ms()
+    std.sys.Fs.remove(t.part_path) catch { std.sys.IoError { .. } => () }
+    replace_transfer(mut st, t)
+    push_event(mut st, "transfer.rejected", t, "rejected")
+    save_state(st)
+    http.Response.json(200, transfer_info(t))
+}
+
+fn fallback_html(web_dir: str) -> str {
+    let h: str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>bdrop</title></head><body><h1>bdrop</h1><p>The web UI files are not installed: put <code>index.html</code>, <code>app.js</code> and <code>style.css</code> in the web directory and reload.</p><p>Web directory: <code>"
+    std.text.push(mut h, web_dir.clone())
+    std.text.push(mut h, "</code></p><p>API: <a href=\"/api/info\">/api/info</a></p></body></html>")
+    h
+}
+
+fn serve_web_file(web_dir: str, file_name: str, content_type: str) -> http.Response needs { std.sys.Fs } {
+    let path = std.path.join(web_dir, file_name)
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        if file_name == "index.html" {
+            let html = fallback_html(web_dir)
+            return http.Response { status: 200, content_type: "text/html; charset=utf-8", headers: "", body: .Text(html) }
+        }
+        return http.Response.text(404, "not found")
+    }
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => return http.Response.text(500, "cannot read web asset"), std.Malformed { .. } => return http.Response.text(500, "web asset is not UTF-8") }
+    http.Response { status: 200, content_type: content_type.clone(), headers: "", body: .Text(text) }
+}
+
+/// The bdrop HTTP API as a `pkg/http` App layer.
+fn new_server_state(move cfg: ServerConfig, move loaded: Vec<Transfer>, started_ms: u64) -> std.sync.Shared<std.sync.Mutex<ServerState>> {
+    std.sync.Shared.new_mutex<ServerState>(ServerState { cfg, started_ms, transfers: loaded, events: [], next_seq: 1 })
+}
+
+pub layer BdropApp(move cfg: ServerConfig, move loaded: Vec<Transfer>, started_ms: u64): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let state: std.sync.Shared<std.sync.Mutex<ServerState>> = new_server_state(move cfg, move loaded, started_ms)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/app.js", 1)?
+        b.add(.Get, "/style.css", 2)?
+        b.add(.Get, "/api/info", 3)?
+        b.add(.Post, "/api/offer", 4)?
+        b.add(.Post, "/api/upload/{id}", 5)?
+        b.add(.Get, "/api/download/{id}", 6)?
+        b.add(.Get, "/api/events", 7)?
+        b.add(.Get, "/api/transfers", 8)?
+        b.add(.Get, "/api/transfers/{id}", 9)?
+        b.add(.Post, "/api/accept/{id}", 10)?
+        b.add(.Post, "/api/reject/{id}", 11)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) {
+            return answer
+        }
+        let rid: u32 = req.route_id()
+        let bearer: Option<str> = req.bearer()
+        let query: str = std.bytes.to_str(req.query()) ?? ""
+        let param0: str = req.param(0) ?? ""
+        let header_chunk: Option<str> = req.header("x-bdrop-chunk")
+        let body: Vec<u8> = std.slice.to_vec(req.body_bytes())
+        if rid == 0 {
+            return std.sync.Shared.with_mutex(state, { mut st => serve_web_file(st.cfg.web_dir, "index.html", "text/html; charset=utf-8") })
+        }
+        if rid == 1 {
+            return std.sync.Shared.with_mutex(state, { mut st => serve_web_file(st.cfg.web_dir, "app.js", "text/javascript; charset=utf-8") })
+        }
+        if rid == 2 {
+            return std.sync.Shared.with_mutex(state, { mut st => serve_web_file(st.cfg.web_dir, "style.css", "text/css; charset=utf-8") })
+        }
+        if rid == 3 {
+            return std.sync.Shared.with_mutex(state, { mut st => handle_info(st) })
+        }
+        if rid == 4 {
+            return std.sync.Shared.with_mutex(state, { mut st => {
+                if !pairing_ok(st.cfg, bearer) {
+                    return error_response(401, ERR_UNAUTHORIZED, "pairing token required (Authorization: Bearer <PIN or QR token>)")
+                }
+                handle_offer(mut st, body[0..body.len()])
+            } })
+        }
+        if rid == 5 {
+            return std.sync.Shared.with_mutex(state, { mut st => {
+                if !pairing_ok(st.cfg, bearer) {
+                    return error_response(401, ERR_UNAUTHORIZED, "pairing token required (Authorization: Bearer <PIN or QR token>)")
+                }
+                handle_upload(mut st, param0, query, header_chunk, body[0..body.len()])
+            } })
+        }
+        if rid == 6 {
+            let dtok = download_token(query, bearer)
+            return std.sync.Shared.with_mutex(state, { mut st => handle_download(st, param0, dtok) })
+        }
+        if rid == 7 {
+            return std.sync.Shared.with_mutex(state, { mut st => {
+                if !pairing_ok(st.cfg, bearer) {
+                    return error_response(401, ERR_UNAUTHORIZED, "pairing token required (Authorization: Bearer <PIN or QR token>)")
+                }
+                let since_opt: Option<u64> = try { .Some(std.num.parse_u64(query_param(query, "since") ?? "0")?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                let since: u64 = since_opt ?? 0
+                let limit_opt: Option<u64> = try { .Some(std.num.parse_u64(query_param(query, "limit") ?? "200")?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                let limit: u64 = limit_opt ?? 200
+                if limit == 0 || limit > 1000 {
+                    limit = 200
+                }
+                handle_events(st, since, limit)
+            } })
+        }
+        if rid == 8 {
+            return std.sync.Shared.with_mutex(state, { mut st => {
+                if !pairing_ok(st.cfg, bearer) {
+                    return error_response(401, ERR_UNAUTHORIZED, "pairing token required (Authorization: Bearer <PIN or QR token>)")
+                }
+                handle_transfers(st)
+            } })
+        }
+        if rid == 9 {
+            return std.sync.Shared.with_mutex(state, { mut st => {
+                if !pairing_ok(st.cfg, bearer) {
+                    return error_response(401, ERR_UNAUTHORIZED, "pairing token required (Authorization: Bearer <PIN or QR token>)")
+                }
+                handle_transfer_get(st, param0)
+            } })
+        }
+        if rid == 10 {
+            return std.sync.Shared.with_mutex(state, { mut st => {
+                if !pairing_ok(st.cfg, bearer) {
+                    return error_response(401, ERR_UNAUTHORIZED, "pairing token required (Authorization: Bearer <PIN or QR token>)")
+                }
+                handle_accept(mut st, param0)
+            } })
+        }
+        if rid == 11 {
+            return std.sync.Shared.with_mutex(state, { mut st => {
+                if !pairing_ok(st.cfg, bearer) {
+                    return error_response(401, ERR_UNAUTHORIZED, "pairing token required (Authorization: Bearer <PIN or QR token>)")
+                }
+                handle_reject(mut st, param0)
+            } })
+        }
+        error_response(404, ERR_NOT_FOUND, "route not found")
+    }
+}
+
+/// Runs the bdrop HTTP server on `cfg.host:cfg.port` until the process stops.
+pub fn serve_http(move cfg: ServerConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let port: u16 = cfg.port
+    let host: str = cfg.host.clone()
+    let addr: u32 = parse_ipv4(host) ?? http.LOOPBACK
+    let loaded: Vec<Transfer> = load_store(cfg.state_dir)
+    let started: u64 = now_ms()
+    provide { BdropApp(move cfg, move loaded, started) } {
+        let opts = http.ServeOptions { addr, config: http.Config { max_body: 64 * 1024 * 1024 } }
+        try { http.serve_with(port, opts, |_ms: u64| -> http.TickAction { http.TickAction.Continue })? } catch {
+            _ => {
+                std.sys.Stdio.eprintln("bdrop: cannot serve on ${host}:${port}")
+                return 1
+            },
+        }
+        0
+    }
+}

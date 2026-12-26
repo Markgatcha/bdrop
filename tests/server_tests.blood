@@ -1,0 +1,213 @@
+namespace bdrop
+
+fn test_cfg(auto_accept: bool) -> ServerConfig {
+    ServerConfig {
+        port: 7717,
+        host: "127.0.0.1",
+        receive_dir: "/recv",
+        state_dir: "/state",
+        web_dir: "/web",
+        device: "test-device",
+        auto_accept,
+        pairing: Pairing { pin: "123456", token: "0123456789abcdef0123456789abcdef", created_ms: 1 },
+    }
+}
+
+fn auth_json() -> str {
+    "Content-Type: application/json\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n"
+}
+
+fn auth_only() -> str {
+    "Authorization: Bearer 0123456789abcdef0123456789abcdef\r\n"
+}
+
+fn body_text(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone(),
+        _ => "",
+    }
+}
+
+fn body_bytes(r: http.Response) -> Vec<u8> {
+    match r.body {
+        .Text(s) => {
+            let b: [u8] = s.clone()
+            std.slice.to_vec(b)
+        },
+        .Bytes(v) => v.clone(),
+        _ => [],
+    }
+}
+
+fn empty_offer_response() -> OfferResponse {
+    OfferResponse { protocol: 0, id: "", status: "", dedup: false, received_chunks: [], missing_chunks: [], upload_url: "", download_url: "", download_token: "" }
+}
+
+fn empty_chunk_ack() -> ChunkAck {
+    ChunkAck { protocol: 0, id: "", chunk: 0, size: 0, hash: "", duplicate: false, received: 0, chunks: 0, complete: false, status: "" }
+}
+
+fn prep_dirs() needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("/state/parts") catch { std.sys.IoError { .. } => () }
+    std.sys.Fs.make_dir_all("/recv") catch { std.sys.IoError { .. } => () }
+}
+
+test "http api: info, offer, upload, download, events, dedup" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, BdropApp(move test_cfg(true), [], 1) } {
+        prep_dirs()
+        let info = http.call(.Get, "/api/info")
+        assert info.status == 200
+        let info_text = body_text(info)
+        assert info_text.contains("\"name\":\"bdrop\"")
+        assert info_text.contains("\"protocol\":1")
+        assert info_text.contains("\"pairing_required\":true")
+        assert info_text.contains("\"chunk_size\":4194304")
+
+        let m = build_manifest("hello.txt", b"hello bdrop", "tester", 1)
+        let offer_json = std.json.encode(Offer { protocol: 1, manifest: m.clone() })
+
+        let r0 = http.call(.Post, "/api/offer", "Content-Type: application/json\r\n", offer_json)
+        assert r0.status == 401
+        assert body_text(r0).contains("\"error\":\"unauthorized\"")
+
+        let r1 = http.call(.Post, "/api/offer", auth_json(), offer_json)
+        assert r1.status == 201
+        let or: OfferResponse = std.json.decode<OfferResponse>(body_text(r1)) ?? empty_offer_response()
+        assert or.status == "accepted"
+        assert or.id.len() == 16
+        assert or.missing_chunks.len() == 1 && or.missing_chunks[0] == 0
+        assert or.download_token.len() == 32
+
+        let r2 = http.call(.Post, "/api/upload/${or.id}?chunk=0", auth_only(), "hello bdrop")
+        assert r2.status == 200
+        let ack: ChunkAck = std.json.decode<ChunkAck>(body_text(r2)) ?? empty_chunk_ack()
+        assert ack.complete && ack.status == "complete" && ack.received == 1 && ack.chunks == 1
+
+        let r3 = http.call(.Get, "/api/transfers", auth_only())
+        assert r3.status == 200
+        assert body_text(r3).contains("\"name\":\"hello.txt\"")
+        let r4 = http.call(.Get, "/api/transfers/${or.id}", auth_only())
+        assert r4.status == 200
+        assert body_text(r4).contains("\"status\":\"complete\"")
+
+        let r5 = http.call(.Get, "/api/download/${or.id}")
+        assert r5.status == 401
+        let r6 = http.call(.Get, "/api/download/${or.id}?token=ffffffffffffffffffffffffffffffff")
+        assert r6.status == 403
+        let r7 = http.call(.Get, "/api/download/${or.id}?token=${or.download_token}")
+        assert r7.status == 200
+        let dl = body_bytes(r7)
+        assert dl.len() == 11
+        assert (std.text.from_utf8_slice(dl[0..dl.len()]) ?? "") == "hello bdrop"
+
+        let r8 = http.call(.Get, "/api/events?since=0", auth_only())
+        assert r8.status == 200
+        let ev_text = body_text(r8)
+        assert ev_text.contains("transfer.offered")
+        assert ev_text.contains("transfer.progress")
+        assert ev_text.contains("transfer.completed")
+        let r8b = http.call(.Get, "/api/events?since=0")
+        assert r8b.status == 401
+
+        let r9 = http.call(.Post, "/api/offer", auth_json(), offer_json)
+        assert r9.status == 200
+        let or2: OfferResponse = std.json.decode<OfferResponse>(body_text(r9)) ?? empty_offer_response()
+        assert or2.dedup && or2.status == "complete" && or2.id == or.id
+
+        let r10 = http.call(.Get, "/")
+        assert r10.status == 200
+        assert body_text(r10).contains("bdrop")
+    }
+}
+
+test "manual accept: pending offer rejects uploads until accepted" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, BdropApp(move test_cfg(false), [], 1) } {
+        prep_dirs()
+        let m = build_manifest("manual.txt", b"manual body", "tester", 1)
+        let offer_json = std.json.encode(Offer { protocol: 1, manifest: m })
+        let r1 = http.call(.Post, "/api/offer", auth_json(), offer_json)
+        assert r1.status == 201
+        let or: OfferResponse = std.json.decode<OfferResponse>(body_text(r1)) ?? empty_offer_response()
+        assert or.status == "pending"
+        let r2 = http.call(.Post, "/api/upload/${or.id}?chunk=0", auth_only(), "manual body")
+        assert r2.status == 409
+        assert body_text(r2).contains("transfer_not_accepted")
+        let r3 = http.call(.Post, "/api/accept/${or.id}", auth_only())
+        assert r3.status == 200
+        assert body_text(r3).contains("\"status\":\"accepted\"")
+        let r4 = http.call(.Post, "/api/upload/${or.id}?chunk=0", auth_only(), "manual body")
+        assert r4.status == 200
+        assert body_text(r4).contains("\"complete\":true")
+    }
+}
+
+test "chunk errors: hash mismatch, size mismatch, out of range, bad manifest" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, BdropApp(move test_cfg(true), [], 1) } {
+        prep_dirs()
+        let m = build_manifest("data.bin", b"0123456789", "tester", 1)
+        let offer_json = std.json.encode(Offer { protocol: 1, manifest: m.clone() })
+        let r1 = http.call(.Post, "/api/offer", auth_json(), offer_json)
+        assert r1.status == 201
+        let or: OfferResponse = std.json.decode<OfferResponse>(body_text(r1)) ?? empty_offer_response()
+
+        let r2 = http.call(.Post, "/api/upload/${or.id}?chunk=0", auth_only(), "short")
+        assert r2.status == 400
+        assert body_text(r2).contains("chunk_size_mismatch")
+
+        let r3 = http.call(.Post, "/api/upload/${or.id}?chunk=0", auth_only(), "9876543210")
+        assert r3.status == 422
+        assert body_text(r3).contains("chunk_hash_mismatch")
+
+        let r4 = http.call(.Post, "/api/upload/${or.id}?chunk=5", auth_only(), "0123456789")
+        assert r4.status == 400
+        assert body_text(r4).contains("chunk_out_of_range")
+
+        let r5 = http.call(.Post, "/api/upload/${or.id}", auth_only(), "0123456789")
+        assert r5.status == 400
+        assert body_text(r5).contains("bad_request")
+
+        let r6 = http.call(.Post, "/api/upload/ffffffffffffffff?chunk=0", auth_only(), "0123456789")
+        assert r6.status == 404
+
+        let bad = Manifest { protocol: 1, name: m.name.clone(), size: m.size, mime: m.mime.clone(), chunk_size: m.chunk_size, chunks: m.chunks, hash: m.hash.clone(), tree_root: "0000000000000000000000000000000000000000000000000000000000000000", chunk_hashes: m.chunk_hashes.clone(), compression: m.compression.clone(), original_size: m.original_size, sender: m.sender.clone(), created_ms: m.created_ms }
+        let r7 = http.call(.Post, "/api/offer", auth_json(), std.json.encode(Offer { protocol: 1, manifest: bad }))
+        assert r7.status == 400
+        assert body_text(r7).contains("manifest_mismatch")
+
+        let r8 = http.call(.Post, "/api/offer", auth_json(), "{not json")
+        assert r8.status == 400
+        assert body_text(r8).contains("malformed_payload")
+
+        let r9 = http.call(.Post, "/api/upload/${or.id}?chunk=0", auth_only(), "0123456789")
+        assert r9.status == 200
+        assert body_text(r9).contains("\"complete\":true")
+    }
+}
+
+test "reject flow and empty file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, BdropApp(move test_cfg(false), [], 1) } {
+        prep_dirs()
+        let m = build_manifest("reject.txt", b"nope", "tester", 1)
+        let offer_json = std.json.encode(Offer { protocol: 1, manifest: m })
+        let r1 = http.call(.Post, "/api/offer", auth_json(), offer_json)
+        assert r1.status == 201
+        let or: OfferResponse = std.json.decode<OfferResponse>(body_text(r1)) ?? empty_offer_response()
+        let r2 = http.call(.Post, "/api/reject/${or.id}", auth_only())
+        assert r2.status == 200
+        assert body_text(r2).contains("\"status\":\"rejected\"")
+        let r3 = http.call(.Post, "/api/upload/${or.id}?chunk=0", auth_only(), "nope")
+        assert r3.status == 409
+        assert body_text(r3).contains("transfer_rejected")
+        let r4 = http.call(.Post, "/api/accept/${or.id}", auth_only())
+        assert r4.status == 409
+
+        let em = build_manifest("empty.bin", b"", "tester", 1)
+        let r5 = http.call(.Post, "/api/offer", auth_json(), std.json.encode(Offer { protocol: 1, manifest: em }))
+        assert r5.status == 201
+        let eor: OfferResponse = std.json.decode<OfferResponse>(body_text(r5)) ?? empty_offer_response()
+        assert eor.status == "complete"
+        let r6 = http.call(.Get, "/api/download/${eor.id}?token=${eor.download_token}")
+        assert r6.status == 200
+        assert body_bytes(r6).len() == 0
+    }
+}
