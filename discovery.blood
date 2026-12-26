@@ -1,28 +1,52 @@
 namespace bdrop
 
-// Discovery seam (S4): mDNS/DNS-SD (`_bdrop._tcp.local`) and the QR payload.
-// The skeleton defines the payload format and the manual `host:port` parser;
-// the mDNS responder/browser and QR rendering land in S4.
+// Discovery seam (S4): LAN address selection, the QR pairing URL, and mDNS /
+// DNS-SD (`_bdrop._tcp.local`) announce + browse.
+//
+// Verified on Marks-laptop (Windows 11, Blood 0.0.22):
+// - `std.sys.Net.local_addrs()` lists loopback, Tailscale link-local and the
+//   Wi-Fi DHCP address; loopback and 169.254/16 are filtered out.
+// - Browsing is pure `std.sys.Net`: an ephemeral UDP socket with
+//   `IP_MULTICAST_IF` set to the LAN address sends a PTR query with the QU bit
+//   and receives unicast replies on the ephemeral port.
+// - Advertising needs source port 5353, which the Windows DNS Client service
+//   already holds; `std.sys.Net.bind` sets SO_EXCLUSIVEADDRUSE and fails, so
+//   the responder uses a `ws2_32` FFI socket with SO_REUSEADDR (Windows only).
 
 /// DNS-SD service type advertised on the LAN.
 pub const SERVICE_TYPE: str = "_bdrop._tcp.local"
 
-/// QR / deep-link payload:
-/// `bdrop://<host>:<port>/?fp=<fingerprint>&t=<pairing_token>`
-/// (`t` is omitted when `token` is empty, `fp` when `fingerprint` is empty).
-/// The web UI reads `t` from the query string to pair.
+/// mDNS multicast group and port.
+pub const MDNS_GROUP: [u8; 4] = [224u8, 0u8, 0u8, 251u8]
+pub const MDNS_PORT: u16 = 5353
+
+/// DNS record types used by the mDNS packets here.
+pub const TYPE_A: u16 = 1
+pub const TYPE_PTR: u16 = 12
+pub const TYPE_TXT: u16 = 16
+pub const TYPE_SRV: u16 = 33
+
+/// Default DNS-SD instance label prefix.
+pub const INSTANCE_PREFIX: str = "bdrop-"
+
+/// QR / pairing URL: `http://<host>:<port>/?t=<pairing_token>`, with
+/// `&fp=<fingerprint>` appended when a TLS fingerprint is known. A phone
+/// camera opens this directly in the browser (the web UI reads `t` from the
+/// query string), so the scheme is `http`/`https`, never `bdrop://`.
 pub fn qr_payload(host: str, port: u16, fingerprint: str, token: str) -> str {
-    let out: str = "bdrop://${host}:${port}/?"
+    let out: str = "http://${host}:${port}/"
     let sep: bool = false
-    if !fingerprint.is_empty() {
-        std.text.push(mut out, "fp=${fingerprint}")
+    if !token.is_empty() {
+        std.text.push(mut out, "?t=${token}")
         sep = true
     }
-    if !token.is_empty() {
+    if !fingerprint.is_empty() {
         if sep {
             std.text.push(mut out, "&")
+        } else {
+            std.text.push(mut out, "?")
         }
-        std.text.push(mut out, "t=${token}")
+        std.text.push(mut out, "fp=${fingerprint}")
     }
     out
 }
@@ -87,4 +111,709 @@ pub fn parse_host_port(s: str) -> Option<(str, u16)> {
         return .None
     }
     .Some((host, port.to_u16()))
+}
+
+// --- LAN address selection ----------------------------------------------------
+
+/// Dotted-quad text for four octets.
+pub fn ipv4_text(ip: [u8; 4]) -> str {
+    "${ip[0]}.${ip[1]}.${ip[2]}.${ip[3]}"
+}
+
+/// Whether `ip` is a usable LAN address: not 0/8, not loopback (127/8) and not
+/// link-local (169.254/16, where Tailscale puts its address on this laptop).
+pub fn is_lan_ipv4(ip: [u8; 4]) -> bool {
+    if ip[0] == 0u8 || ip[0] == 127u8 {
+        return false
+    }
+    if ip[0] == 169u8 && ip[1] == 254u8 {
+        return false
+    }
+    true
+}
+
+/// Whether `ip` is in an RFC 1918 private range (10/8, 172.16/12, 192.168/16).
+pub fn is_private_ipv4(ip: [u8; 4]) -> bool {
+    if ip[0] == 10u8 {
+        return true
+    }
+    if ip[0] == 192u8 && ip[1] == 168u8 {
+        return true
+    }
+    if ip[0] == 172u8 && ip[1] >= 16u8 && ip[1] <= 31u8 {
+        return true
+    }
+    false
+}
+
+/// Picks the LAN IPv4 address from `addrs`: the first private address, else the
+/// first non-loopback non-link-local address.
+pub fn pick_lan_ipv4(addrs: Vec<std.sys.Ipv4Addr>) -> Option<[u8; 4]> {
+    let fallback: Option<[u8; 4]> = .None
+    for a in addrs {
+        let oc: [u8; 4] = a.octets()
+        if !is_lan_ipv4(oc) {
+            continue
+        }
+        if is_private_ipv4(oc) {
+            return .Some(oc)
+        }
+        if fallback is .None {
+            fallback = .Some(oc)
+        }
+    }
+    fallback
+}
+
+/// The laptop's LAN IPv4 address as octets (see `pick_lan_ipv4`).
+pub fn local_ipv4_octets() -> Option<[u8; 4]> needs { std.sys.Net } {
+    let addrs_opt: Option<Vec<std.sys.Ipv4Addr>> = try { .Some(std.sys.Net.local_addrs()?) } catch { std.sys.IoError { .. } => .None }
+    if addrs_opt is .None {
+        return .None
+    }
+    let addrs: Vec<std.sys.Ipv4Addr> = addrs_opt ?? return .None
+    pick_lan_ipv4(addrs)
+}
+
+/// The laptop's LAN IPv4 address as dotted text, e.g. `192.168.1.153`.
+pub fn local_ipv4() -> Option<str> needs { std.sys.Net } {
+    let oc: [u8; 4] = local_ipv4_octets() ?? return .None
+    .Some(ipv4_text(oc))
+}
+
+// --- mDNS / DNS-SD packets ----------------------------------------------------
+
+/// A DNS-SD service instance to announce on the LAN.
+pub struct MdnsService {
+    pub instance: str,
+    pub host: str,
+    pub port: u16,
+    pub ip: [u8; 4],
+    pub txt: str,
+    pub ttl: u32,
+}
+
+/// A peer found by browsing `_bdrop._tcp.local`.
+pub struct MdnsPeer {
+    pub name: str,
+    pub host: str,
+    pub port: u16,
+    pub ip: str,
+    pub txt: str,
+}
+
+/// A parsed DNS resource record (only the fields the peer join needs).
+priv struct MdnsRecord {
+    owner: str,
+    rtype: u16,
+    port: u16,
+    target: str,
+    txt: str,
+    ip: str,
+}
+
+/// Network-order-in-memory u32 for four octets (SockAddrIn.addr, ip_mreq,
+/// IP_MULTICAST_IF). `Ipv4Addr.bits()` is host-order and must not be mixed in.
+priv fn ip4_le(ip: [u8; 4]) -> u32 {
+    ip[0].to_u32() | (ip[1].to_u32() << 8u32) | (ip[2].to_u32() << 16u32) | (ip[3].to_u32() << 24u32)
+}
+
+/// Host-order u32 for four octets (`Ipv4Addr.from_bits`).
+priv fn ip4_be(ip: [u8; 4]) -> u32 {
+    (ip[0].to_u32() << 24u32) | (ip[1].to_u32() << 16u32) | (ip[2].to_u32() << 8u32) | ip[3].to_u32()
+}
+
+priv fn push_dotted_name(mut b: std.bytes.Bytes, name: str) {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == '.' {
+            if i > start {
+                b.push_byte((i - start).to_u8())
+                b.push_str(name[start..i])
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < name.len() {
+        b.push_byte((name.len() - start).to_u8())
+        b.push_str(name[start..name.len()])
+    }
+    b.push_byte(0u8)
+}
+
+priv fn push_ptr_answer(mut b: std.bytes.Bytes, owner: str, target: str, ttl: u32) {
+    push_dotted_name(mut b, owner)
+    b.push_u16_be(TYPE_PTR)
+    b.push_u16_be(1u16)
+    b.push_u32_be(ttl)
+    let rdata: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_dotted_name(mut rdata, target)
+    b.push_u16_be(rdata.len().to_u16())
+    b.push_bytes(rdata.view_of())
+}
+
+priv fn push_srv_answer(mut b: std.bytes.Bytes, owner: str, port: u16, target: str, ttl: u32) {
+    push_dotted_name(mut b, owner)
+    b.push_u16_be(TYPE_SRV)
+    b.push_u16_be(0x8001u16)
+    b.push_u32_be(ttl)
+    let rdata: std.bytes.Bytes = std.bytes.Bytes.new()
+    rdata.push_u16_be(0u16)
+    rdata.push_u16_be(0u16)
+    rdata.push_u16_be(port)
+    push_dotted_name(mut rdata, target)
+    b.push_u16_be(rdata.len().to_u16())
+    b.push_bytes(rdata.view_of())
+}
+
+priv fn push_txt_answer(mut b: std.bytes.Bytes, owner: str, txt: str, ttl: u32) {
+    push_dotted_name(mut b, owner)
+    b.push_u16_be(TYPE_TXT)
+    b.push_u16_be(0x8001u16)
+    b.push_u32_be(ttl)
+    let rdata: std.bytes.Bytes = std.bytes.Bytes.new()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= txt.len() {
+        if i == txt.len() || txt.byte(i) == ' ' {
+            if i > start {
+                let part: str = txt[start..i]
+                let n: u64 = part.len()
+                if n > 255u64 {
+                    n = 255u64
+                }
+                rdata.push_byte(n.to_u8())
+                rdata.push_str(part[0..n])
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if rdata.len() == 0u64 {
+        rdata.push_byte(0u8)
+    }
+    b.push_u16_be(rdata.len().to_u16())
+    b.push_bytes(rdata.view_of())
+}
+
+priv fn push_a_answer(mut b: std.bytes.Bytes, owner: str, ip: [u8; 4], ttl: u32) {
+    push_dotted_name(mut b, owner)
+    b.push_u16_be(TYPE_A)
+    b.push_u16_be(0x8001u16)
+    b.push_u32_be(ttl)
+    b.push_u16_be(4u16)
+    b.push_bytes(ip)
+}
+
+/// The mDNS announcement for `svc`: PTR (`_bdrop._tcp.local` -> instance), SRV
+/// (instance -> host:port), TXT (`v=1 ...`) and A (host -> ip).
+pub fn mdns_announcement(svc: MdnsService) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u16_be(0u16)
+    b.push_u16_be(0x8400u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(4u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(0u16)
+    let inst: str = "${svc.instance}.${SERVICE_TYPE}"
+    push_ptr_answer(mut b, SERVICE_TYPE, inst, svc.ttl)
+    push_srv_answer(mut b, inst, svc.port, svc.host, svc.ttl)
+    push_txt_answer(mut b, inst, svc.txt, svc.ttl)
+    push_a_answer(mut b, svc.host, svc.ip, svc.ttl)
+    b.into_vec()
+}
+
+/// A PTR query for `service`; `qu` sets the unicast-response bit (class 0x8001).
+pub fn mdns_query(service: str, qu: bool) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u16_be(0u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(1u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(0u16)
+    push_dotted_name(mut b, service)
+    b.push_u16_be(TYPE_PTR)
+    if qu {
+        b.push_u16_be(0x8001u16)
+    } else {
+        b.push_u16_be(1u16)
+    }
+    b.into_vec()
+}
+
+priv fn rd_u16(packet: [u8], at: u64) -> u16 {
+    (packet[at].to_u16() << 8u16) | packet[at + 1u64].to_u16()
+}
+
+priv fn lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' {
+        c + 32u8
+    } else {
+        c
+    }
+}
+
+/// ASCII case-insensitive equality (DNS names compare case-insensitively).
+pub fn eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if lower_byte(a.byte(i)) != lower_byte(b.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// The first label of a dotted name (`bdrop-py._bdrop._tcp.local` -> `bdrop-py`).
+pub fn first_label(name: str) -> str {
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == '.' {
+            return name[0..i].clone()
+        }
+        i += 1
+    }
+    name.clone()
+}
+
+/// Reads a DNS name at `start`, following compression pointers. Returns the
+/// dotted name and the offset just past the name in the original stream.
+priv fn read_name(packet: [u8], start: u64) -> Option<(str, u64)> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pos: u64 = start
+    let next: u64 = start
+    let jumped: bool = false
+    let hops: u64 = 0
+    while pos < packet.len {
+        let len: u8 = packet[pos]
+        if len == 0u8 {
+            if !jumped {
+                next = pos + 1u64
+            }
+            return .Some((out.into_str_lossy(), next))
+        }
+        let top: u8 = len & 0xc0u8
+        if top == 0xc0u8 {
+            if pos + 1u64 >= packet.len {
+                return .None
+            }
+            let ptr: u64 = ((len & 0x3fu8).to_u64() << 8u64) | packet[pos + 1u64].to_u64()
+            if !jumped {
+                next = pos + 2u64
+                jumped = true
+            }
+            hops += 1u64
+            if hops > 16u64 || ptr >= packet.len {
+                return .None
+            }
+            pos = ptr
+            continue
+        }
+        if top != 0u8 {
+            return .None
+        }
+        let n: u64 = len.to_u64()
+        if pos + 1u64 + n > packet.len {
+            return .None
+        }
+        if out.len() > 0u64 {
+            out.push_byte(46u8)
+        }
+        out.push_bytes(packet[pos + 1u64..pos + 1u64 + n])
+        pos = pos + 1u64 + n
+    }
+    .None
+}
+
+priv fn txt_text(packet: [u8], rdata: u64, rdlen: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pos: u64 = rdata
+    let end: u64 = rdata + rdlen
+    while pos < end {
+        let n: u64 = packet[pos].to_u64()
+        if pos + 1u64 + n > end {
+            break
+        }
+        if out.len() > 0u64 {
+            out.push_byte(32u8)
+        }
+        out.push_bytes(packet[pos + 1u64..pos + 1u64 + n])
+        pos = pos + 1u64 + n
+    }
+    out.into_str_lossy()
+}
+
+/// Parses one mDNS response packet and returns the peers it describes for
+/// `service` (e.g. `_bdrop._tcp.local`). Records are joined by owner name:
+/// PTR gives the instance, SRV the host and port, TXT the text, A the address.
+pub fn parse_mdns_peers(packet: [u8], service: str) -> Vec<MdnsPeer> {
+    let peers: Vec<MdnsPeer> = []
+    if packet.len < 12u64 {
+        return peers
+    }
+    let qd: u64 = rd_u16(packet, 4u64).to_u64()
+    let an: u64 = rd_u16(packet, 6u64).to_u64()
+    let ns: u64 = rd_u16(packet, 8u64).to_u64()
+    let ar: u64 = rd_u16(packet, 10u64).to_u64()
+    let pos: u64 = 12u64
+    let i: u64 = 0
+    while i < qd {
+        let nm = read_name(packet, pos)
+        if nm is .None {
+            return peers
+        }
+        let (_, after) = nm ?? return peers
+        pos = after + 4u64
+        i += 1
+    }
+    let recs: Vec<MdnsRecord> = []
+    let total: u64 = an + ns + ar
+    let r: u64 = 0
+    while r < total {
+        let nm = read_name(packet, pos)
+        if nm is .None {
+            break
+        }
+        let (owner, after) = nm ?? return peers
+        if after + 10u64 > packet.len {
+            break
+        }
+        let rtype: u16 = rd_u16(packet, after)
+        let rdlen: u64 = rd_u16(packet, after + 8u64).to_u64()
+        let rdata: u64 = after + 10u64
+        if rdata + rdlen > packet.len {
+            break
+        }
+        if rtype == TYPE_PTR {
+            let t = read_name(packet, rdata)
+            if t is .Some(tv) {
+                let (target, _) = tv
+                recs.push(MdnsRecord { owner, rtype, port: 0u16, target, txt: "", ip: "" })
+            }
+        } else if rtype == TYPE_SRV {
+            if rdlen >= 6u64 {
+                let port: u16 = rd_u16(packet, rdata + 4u64)
+                let t = read_name(packet, rdata + 6u64)
+                if t is .Some(tv) {
+                    let (target, _) = tv
+                    recs.push(MdnsRecord { owner, rtype, port, target, txt: "", ip: "" })
+                }
+            }
+        } else if rtype == TYPE_TXT {
+            let txt: str = txt_text(packet, rdata, rdlen)
+            recs.push(MdnsRecord { owner, rtype, port: 0u16, target: "", txt, ip: "" })
+        } else if rtype == TYPE_A {
+            if rdlen == 4u64 {
+                let ip: str = ipv4_text([packet[rdata], packet[rdata + 1u64], packet[rdata + 2u64], packet[rdata + 3u64]])
+                recs.push(MdnsRecord { owner, rtype, port: 0u16, target: "", txt: "", ip })
+            }
+        }
+        pos = rdata + rdlen
+        r += 1
+    }
+    let i2: u64 = 0
+    while i2 < recs.len() {
+        if recs[i2].rtype == TYPE_PTR && eq_ignore_case(recs[i2].owner, service) {
+            let instance: str = recs[i2].target.clone()
+            let peer: MdnsPeer = MdnsPeer { name: first_label(instance), host: "", port: 0u16, ip: "", txt: "" }
+            let j: u64 = 0
+            while j < recs.len() {
+                if recs[j].rtype == TYPE_SRV && eq_ignore_case(recs[j].owner, instance) {
+                    peer.port = recs[j].port
+                    peer.host = recs[j].target.clone()
+                } else if recs[j].rtype == TYPE_TXT && eq_ignore_case(recs[j].owner, instance) {
+                    peer.txt = recs[j].txt.clone()
+                }
+                j += 1
+            }
+            if !peer.host.is_empty() {
+                let k: u64 = 0
+                while k < recs.len() {
+                    if recs[k].rtype == TYPE_A && eq_ignore_case(recs[k].owner, peer.host) {
+                        peer.ip = recs[k].ip.clone()
+                    }
+                    k += 1
+                }
+            }
+            peers.push(peer)
+        }
+        i2 += 1
+    }
+    peers
+}
+
+/// Whether `packet` is a DNS query asking for `svc` (PTR for the service type,
+/// or SRV/TXT for the instance, or A for the host). Responses are ignored.
+pub fn mdns_query_wants_service(packet: [u8], svc: MdnsService) -> bool {
+    if packet.len < 12u64 {
+        return false
+    }
+    let flags: u16 = rd_u16(packet, 2u64)
+    if (flags & 0x8000u16) != 0u16 {
+        return false
+    }
+    let qd: u64 = rd_u16(packet, 4u64).to_u64()
+    let inst: str = "${svc.instance}.${SERVICE_TYPE}"
+    let pos: u64 = 12u64
+    let i: u64 = 0
+    while i < qd {
+        let nm = read_name(packet, pos)
+        if nm is .None {
+            return false
+        }
+        let (name, after) = nm ?? return false
+        if after + 4u64 > packet.len {
+            return false
+        }
+        let qtype: u16 = rd_u16(packet, after)
+        if eq_ignore_case(name, SERVICE_TYPE) && (qtype == TYPE_PTR || qtype == 255u16) {
+            return true
+        }
+        if eq_ignore_case(name, inst) && (qtype == TYPE_SRV || qtype == TYPE_TXT || qtype == 255u16) {
+            return true
+        }
+        if eq_ignore_case(name, svc.host) && (qtype == TYPE_A || qtype == 255u16) {
+            return true
+        }
+        pos = after + 4u64
+        i += 1
+    }
+    false
+}
+
+priv fn merge_peer(mut peers: Vec<MdnsPeer>, p: MdnsPeer) {
+    let i: u64 = 0
+    while i < peers.len() {
+        if peers[i].name == p.name {
+            if !p.host.is_empty() {
+                peers[i].host = p.host.clone()
+            }
+            if p.port != 0u16 {
+                peers[i].port = p.port
+            }
+            if !p.ip.is_empty() {
+                peers[i].ip = p.ip.clone()
+            }
+            if !p.txt.is_empty() {
+                peers[i].txt = p.txt.clone()
+            }
+            return
+        }
+        i += 1
+    }
+    peers.push(p.clone())
+}
+
+/// Browses `_bdrop._tcp.local` for `timeout_ms` and returns the peers found.
+/// Pure `std.sys.Net`: an ephemeral UDP socket with `IP_MULTICAST_IF` set to
+/// the LAN address, a PTR query with the QU bit, and unicast replies collected
+/// on the ephemeral port. The query is resent every second.
+pub fn browse(timeout_ms: u64) -> Vec<MdnsPeer> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let peers: Vec<MdnsPeer> = []
+    let lan: Option<[u8; 4]> = local_ipv4_octets()
+    if lan is .None {
+        return peers
+    }
+    let ip: [u8; 4] = lan ?? return peers
+    let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?) } catch { std.sys.IoError { .. } => .None }
+    match fd_opt {
+        .Some(fd) => {
+            defer std.sys.Net.close_quiet(move fd)
+            let _ = try { std.os.set_option(fd, 0i32, 9i32, ip4_le(ip).cast_signed())?; true } catch { std.os.Errno { .. } => false }
+            let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+            let query: Vec<u8> = mdns_query(SERVICE_TYPE, true)
+            let dest: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip4_be(MDNS_GROUP)), MDNS_PORT)
+            let start: u64 = std.time.wall_ns().to_u64() / 1_000_000u64
+            let deadline: u64 = start + timeout_ms
+            let next_send: u64 = start
+            while true {
+                let now: u64 = std.time.wall_ns().to_u64() / 1_000_000u64
+                if now >= deadline {
+                    break
+                }
+                if now >= next_send {
+                    let _ = try { std.sys.Net.send_to(fd, dest, query[0..query.len()])?; true } catch { std.sys.IoError { .. } => false }
+                    next_send = now + 1000u64
+                }
+                let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+                let r: Result<std.sys.DatagramInfo, std.sys.IoError> = try { std.sys.Net.recv_from(fd, mut rx, 9000u64)? }
+                match r {
+                    .Ok(_) => {
+                        for p in parse_mdns_peers(rx.view_of(), SERVICE_TYPE) {
+                            merge_peer(mut peers, p)
+                        }
+                    },
+                    .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {
+                        std.sys.Clock.sleep(std.time.millis(10))
+                    },
+                    .Err(_) => break,
+                }
+            }
+            peers
+        },
+        .None => peers,
+    }
+}
+
+// --- mDNS responder (Windows: ws2_32 FFI socket on 5353) ----------------------
+
+@derive(Copy)
+@repr(C)
+priv struct WsaData {
+    words: [u64; 51],
+}
+
+@derive(Copy)
+@repr(C)
+priv struct SockAddrIn {
+    family: u16,
+    port: u16,
+    addr: u32,
+    zero: [u8; 8],
+}
+
+@derive(Copy)
+@repr(C)
+priv struct IpMreq {
+    multiaddr: u32,
+    interface: u32,
+}
+
+pub shareable extern service Ws2 {
+    fn wsa_startup(version: u16, mut data: WsaData) -> i32 = "WSAStartup";
+    fn wsa_socket_w(af: i32, ty: i32, proto: i32, proto_info: u64, group: u32, flags: u32) -> u64 = "WSASocketW";
+    fn setsockopt(sock: u64, level: i32, optname: i32, @ptr optval: [u8], optlen: i32) -> i32 = "setsockopt";
+    fn setsockopt_mreq(sock: u64, level: i32, optname: i32, optval: IpMreq, optlen: i32) -> i32 = "setsockopt";
+    fn bind(sock: u64, addr: SockAddrIn, namelen: i32) -> i32 = "bind";
+    fn sendto(sock: u64, @ptr buf: [u8], len: i32, flags: i32, to: SockAddrIn, tolen: i32) -> i32 = "sendto";
+    fn recvfrom(sock: u64, @ptr mut buf: [u8], len: i32, flags: i32, mut from: SockAddrIn, mut fromlen: u32) -> i32 = "recvfrom";
+    fn closesocket(sock: u64) -> i32 = "closesocket";
+    fn wsa_get_last_error() -> i32 = "WSAGetLastError";
+    fn ioctlsocket(sock: u64, cmd: u32, mut argp: u32) -> i32 = "ioctlsocket";
+}
+
+/// Handle to the mDNS responder socket (Windows: a `ws2_32` socket bound to
+/// 5353 with SO_REUSEADDR, joined to 224.0.0.251 on the LAN address).
+pub struct Advertiser {
+    pub sock: u64,
+    pub ip: [u8; 4],
+    pub open: bool,
+}
+
+priv fn sockaddr_in(ip: [u8; 4], port: u16) -> SockAddrIn {
+    SockAddrIn {
+        family: 2u16,
+        port: ((port >> 8u16) | (port << 8u16)),
+        addr: ip4_le(ip),
+        zero: [0u8; 8],
+    }
+}
+
+/// Opens the mDNS responder socket on `ip`. `None` when the socket cannot be
+/// created or bound (non-Windows targets are not wired yet).
+pub fn advertise_open(ip: [u8; 4]) -> Option<Advertiser> needs { Ws2 } {
+    if std.os.target() is .Windows {
+        return advertise_open_windows(ip)
+    }
+    .None
+}
+
+priv fn advertise_open_windows(ip: [u8; 4]) -> Option<Advertiser> needs { Ws2 } {
+    let wsa: WsaData = WsaData { words: [0u64; 51] }
+    let wr: i32 = Ws2.wsa_startup(0x0202u16, mut wsa)
+    if wr != 0i32 {
+        return .None
+    }
+    let sock: u64 = Ws2.wsa_socket_w(2i32, 2i32, 0i32, 0u64, 0u32, 0x81u32)
+    if sock == 0xffff_ffff_ffff_ffffu64 {
+        return .None
+    }
+    let one: [u8] = [1u8, 0u8, 0u8, 0u8]
+    let _ = Ws2.setsockopt(sock, 0xffffi32, 4i32, one, 4i32)
+    let r_bind: i32 = Ws2.bind(sock, sockaddr_in([0u8, 0u8, 0u8, 0u8], MDNS_PORT), 16i32)
+    if r_bind != 0i32 {
+        let _ = Ws2.closesocket(sock)
+        return .None
+    }
+    let mreq: IpMreq = IpMreq { multiaddr: ip4_le(MDNS_GROUP), interface: ip4_le(ip) }
+    let _ = Ws2.setsockopt_mreq(sock, 0i32, 12i32, mreq, 8i32)
+    let ttl: [u8] = [255u8, 0u8, 0u8, 0u8]
+    let _ = Ws2.setsockopt(sock, 0i32, 10i32, ttl, 4i32)
+    let loopv: [u8] = [1u8, 0u8, 0u8, 0u8]
+    let _ = Ws2.setsockopt(sock, 0i32, 11i32, loopv, 4i32)
+    let ifv: [u8] = [ip[0], ip[1], ip[2], ip[3]]
+    let _ = Ws2.setsockopt(sock, 0i32, 9i32, ifv, 4i32)
+    let nb: u32 = 1u32
+    let _ = Ws2.ioctlsocket(sock, 0x8004667eu32, mut nb)
+    .Some(Advertiser { sock, ip, open: true })
+}
+
+/// Sends the announcement for `svc` to 224.0.0.251:5353.
+pub fn advertise_announce(a: Advertiser, svc: MdnsService) -> bool needs { Ws2 } {
+    if std.os.target() is .Windows {
+        return advertise_announce_windows(a, svc)
+    }
+    false
+}
+
+priv fn advertise_announce_windows(a: Advertiser, svc: MdnsService) -> bool needs { Ws2 } {
+    let pkt: Vec<u8> = mdns_announcement(svc)
+    let n: i32 = Ws2.sendto(a.sock, pkt[0..pkt.len()], pkt.len().to_i32(), 0i32, sockaddr_in(MDNS_GROUP, MDNS_PORT), 16i32)
+    n > 0i32
+}
+
+/// Drains pending mDNS packets on the responder socket and answers queries for
+/// `_bdrop._tcp.local` (or our instance/host) with the announcement. Queries
+/// from a non-5353 source port get a unicast reply (legacy querier); others get
+/// the multicast announcement. Returns the number of packets answered.
+pub fn advertise_poll(a: Advertiser, svc: MdnsService) -> u64 needs { Ws2 } {
+    if std.os.target() is .Windows {
+        return advertise_poll_windows(a, svc)
+    }
+    0u64
+}
+
+priv fn advertise_poll_windows(a: Advertiser, svc: MdnsService) -> u64 needs { Ws2 } {
+    let answered: u64 = 0u64
+    let pkt: Vec<u8> = mdns_announcement(svc)
+    let buf: [u8; 9000] = [0u8; 9000]
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let from: SockAddrIn = SockAddrIn { family: 0u16, port: 0u16, addr: 0u32, zero: [0u8; 8] }
+        let fromlen: u32 = 16u32
+        let n: i32 = Ws2.recvfrom(a.sock, mut buf, 9000i32, 0i32, mut from, mut fromlen)
+        if n < 0i32 {
+            break
+        }
+        let len: u64 = n.to_u64()
+        if mdns_query_wants_service(buf[0u64..len], svc) {
+            let fport: u16 = ((from.port >> 8u16) | (from.port << 8u16))
+            if fport != MDNS_PORT {
+                let _ = Ws2.sendto(a.sock, pkt[0..pkt.len()], pkt.len().to_i32(), 0i32, from, 16i32)
+            } else {
+                let _ = Ws2.sendto(a.sock, pkt[0..pkt.len()], pkt.len().to_i32(), 0i32, sockaddr_in(MDNS_GROUP, MDNS_PORT), 16i32)
+            }
+            answered += 1u64
+        }
+        i += 1u64
+    }
+    answered
+}
+
+/// Closes the responder socket.
+pub fn advertise_close(a: Advertiser) needs { Ws2 } {
+    if std.os.target() is .Windows {
+        advertise_close_windows(a)
+    }
+}
+
+priv fn advertise_close_windows(a: Advertiser) needs { Ws2 } {
+    let _ = Ws2.closesocket(a.sock)
 }

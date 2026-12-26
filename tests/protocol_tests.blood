@@ -140,9 +140,9 @@ test "parse_host_port and qr_payload" {
     assert parse_host_port("host:notaport") is .None
     assert parse_host_port("host:0") is .None
     assert parse_host_port("host:70000") is .None
-    assert qr_payload("192.168.1.5", 7717, "fp123", "tok456") == "bdrop://192.168.1.5:7717/?fp=fp123&t=tok456"
-    assert qr_payload("h", 7717, "", "tok") == "bdrop://h:7717/?t=tok"
-    assert qr_payload("h", 7717, "fp", "") == "bdrop://h:7717/?fp=fp"
+    assert qr_payload("192.168.1.5", 7717, "fp123", "tok456") == "http://192.168.1.5:7717/?t=tok456&fp=fp123"
+    assert qr_payload("h", 7717, "", "tok") == "http://h:7717/?t=tok"
+    assert qr_payload("h", 7717, "fp", "") == "http://h:7717/?fp=fp"
 }
 
 test "pairing tokens and constant-time compare" {

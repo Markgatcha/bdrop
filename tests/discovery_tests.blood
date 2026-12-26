@@ -1,0 +1,199 @@
+namespace bdrop
+
+// S4 discovery + pairing tests: QR encoder vectors (Nayuki qrcodegen 1.8.0,
+// byte mode, ECC M), QR renderers, the http pairing URL, LAN address
+// selection, mDNS packet build/parse (including a real zeroconf reply captured
+// on Marks-laptop) and pairing PIN rotation.
+
+priv fn bits_of(modules: Vec<u8>) -> str {
+    let out: str = ""
+    for m in modules {
+        std.text.push(mut out, if m == 1u8 { "1" } else { "0" })
+    }
+    out
+}
+
+test "qr_payload is an http pairing URL a phone browser opens" {
+    assert qr_payload("192.168.1.153", 7717, "", "abc123") == "http://192.168.1.153:7717/?t=abc123"
+    assert qr_payload("192.168.1.153", 7717, "fp123", "tok456") == "http://192.168.1.153:7717/?t=tok456&fp=fp123"
+    assert qr_payload("h", 7717, "fp", "") == "http://h:7717/?fp=fp"
+    assert qr_payload("h", 7717, "", "") == "http://h:7717/"
+    assert !qr_payload("h", 7717, "", "tok").starts_with("bdrop://")
+}
+
+test "qr_matrix matches Nayuki qrcodegen vectors" {
+    let q1 = qr_matrix("HELLO") ?? QrCode { version: 0u32, mask: 0u32, size: 0u32, modules: [] }
+    assert q1.version == 1u32
+    assert q1.mask == 4u32
+    assert q1.size == 21u32
+    assert q1.modules.len() == 441u64
+    assert bits_of(q1.modules) == "111111101101001111111100000100110101000001101110100111101011101101110101001001011101101110101000101011101100000101011001000001111111101010101111111000000001111100000000100010111111011111001000111001011100101111101100101011001110010111001000100011010000001011100100111000110000000001110111001011111111101100110001010100000100001100100010101110101001001110101101110100001100001011101110100111001111000100000100100011000000111111101000111110101"
+
+    let q2 = qr_matrix("http://192.168.1.153:7717/?t=abc123") ?? QrCode { version: 0u32, mask: 0u32, size: 0u32, modules: [] }
+    assert q2.version == 3u32
+    assert q2.mask == 2u32
+    assert q2.size == 29u32
+    assert q2.modules.len() == 841u64
+    assert bits_of(q2.modules) == "1111111000011001100100111111110000010010010000100101000001101110101100001010011010111011011101010100000011010101110110111010101111110001001011101100000101100111110100010000011111111010101010101010111111100000000110011000001000000000101111100011001111111011111000010100000110000000100101000100101011111010010100100110000000010010100001000010110100100110101110010001111011010110010000001010001100111001010101101001100110111111001110001001110110111001101000011010001010000010101110111110110000100101001010101100001010110111011000011101011001110010100110010011000101010100000011010010101111110111000101001111101110000000010000110100110001111111111110011011110001101011100100000101010110000101000100011011101010100011011011111111010111010100001001100110100011101110101010010110011010110101000001001110101000011011001011111110111110110100000001100"
+
+    let too_long: str = ""
+    let i: u64 = 0
+    while i < 214u64 {
+        std.text.push(mut too_long, "a")
+        i += 1
+    }
+    assert qr_matrix(too_long) is .None
+    assert qr_matrix("") is .Some(_)
+}
+
+test "qr renderers produce svg, png and terminal output" {
+    let url: str = "http://192.168.1.153:7717/?t=abc123"
+    let svg = qr_svg(url) ?? ""
+    assert svg.starts_with("<svg ")
+    assert svg.contains("viewBox=\"0 0 296 296\"")
+    assert svg.contains("fill=\"#000\"")
+    assert svg.ends_with("</svg>")
+
+    let png = qr_png(url) ?? []
+    assert png.len() > 100u64
+    assert png[0] == 0x89u8 && png[1] == 0x50u8 && png[2] == 0x4eu8 && png[3] == 0x47u8
+
+    let term = qr_terminal(url) ?? ""
+    assert term.contains("\x1b[30;47m")
+    assert term.contains("\x1b[0m")
+    assert term.contains("\u{2588}")
+    assert qr_svg("") is .Some(_)
+}
+
+test "lan address selection skips loopback and link-local" {
+    assert !is_lan_ipv4([127u8, 0u8, 0u8, 1u8])
+    assert !is_lan_ipv4([169u8, 254u8, 83u8, 107u8])
+    assert !is_lan_ipv4([0u8, 0u8, 0u8, 0u8])
+    assert is_lan_ipv4([192u8, 168u8, 1u8, 153u8])
+    assert is_private_ipv4([192u8, 168u8, 1u8, 153u8])
+    assert is_private_ipv4([10u8, 0u8, 0u8, 5u8])
+    assert is_private_ipv4([172u8, 16u8, 0u8, 1u8])
+    assert is_private_ipv4([172u8, 31u8, 255u8, 254u8])
+    assert !is_private_ipv4([172u8, 32u8, 0u8, 1u8])
+    assert !is_private_ipv4([8u8, 8u8, 8u8, 8u8])
+    assert ipv4_text([192u8, 168u8, 1u8, 153u8]) == "192.168.1.153"
+
+    let addrs: Vec<std.sys.Ipv4Addr> = [
+        std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]),
+        std.sys.Ipv4Addr.from_octets([169u8, 254u8, 83u8, 107u8]),
+        std.sys.Ipv4Addr.from_octets([192u8, 168u8, 1u8, 153u8]),
+    ]
+    let picked = pick_lan_ipv4(addrs) ?? [0u8, 0u8, 0u8, 0u8]
+    assert ipv4_text(picked) == "192.168.1.153"
+
+    let public_only: Vec<std.sys.Ipv4Addr> = [
+        std.sys.Ipv4Addr.from_octets([169u8, 254u8, 1u8, 2u8]),
+        std.sys.Ipv4Addr.from_octets([8u8, 8u8, 8u8, 8u8]),
+        std.sys.Ipv4Addr.from_octets([1u8, 1u8, 1u8, 1u8]),
+    ]
+    let fallback = pick_lan_ipv4(public_only) ?? [0u8, 0u8, 0u8, 0u8]
+    assert ipv4_text(fallback) == "8.8.8.8"
+
+    let none: Vec<std.sys.Ipv4Addr> = [std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8])]
+    assert pick_lan_ipv4(none) is .None
+}
+
+test "mdns query and announcement round trip" {
+    let q = mdns_query(SERVICE_TYPE, true)
+    assert hex_encode(q[0..q.len()]) == "000000000001000000000000065f6264726f70045f746370056c6f63616c00000c8001"
+    let q2 = mdns_query(SERVICE_TYPE, false)
+    assert hex_encode(q2[0..q2.len()]) == "000000000001000000000000065f6264726f70045f746370056c6f63616c00000c0001"
+
+    let svc = MdnsService {
+        instance: "bdrop-marks-laptop",
+        host: "marks-laptop.local",
+        port: 7717u16,
+        ip: [192u8, 168u8, 1u8, 153u8],
+        txt: "v=1 name=marks-laptop",
+        ttl: 120u32,
+    }
+    let pkt = mdns_announcement(svc)
+    let peers = parse_mdns_peers(pkt[0..pkt.len()], SERVICE_TYPE)
+    assert peers.len() == 1u64
+    assert peers[0].name == "bdrop-marks-laptop"
+    assert peers[0].host == "marks-laptop.local"
+    assert peers[0].port == 7717u16
+    assert peers[0].ip == "192.168.1.153"
+    assert peers[0].txt == "v=1 name=marks-laptop"
+
+    assert mdns_query_wants_service(q[0..q.len()], svc)
+    assert !mdns_query_wants_service(pkt[0..pkt.len()], svc)
+    let other_q = mdns_query("_googlecast._tcp.local", true)
+    assert !mdns_query_wants_service(other_q[0..other_q.len()], svc)
+    assert parse_mdns_peers(pkt[0..pkt.len()], "_googlecast._tcp.local").len() == 0u64
+}
+
+test "parse_mdns_peers parses a real zeroconf reply" {
+    // 110-byte multicast reply captured on Marks-laptop: PTR bdrop-py._bdrop._tcp.local,
+    // TXT "v=1" "name=py-peer", SRV port 7717 target bdrop-py.local (compressed names).
+    let pkt = hex_decode("000084000000000100000002065f6264726f70045f746370056c6f63616c00000c000100001194000b086264726f702d7079c00cc0290010800100001194001103763d310c6e616d653d70792d70656572c02900218001000000780011000000001e25086264726f702d7079c018") ?? []
+    let peers = parse_mdns_peers(pkt[0..pkt.len()], SERVICE_TYPE)
+    assert peers.len() == 1u64
+    assert peers[0].name == "bdrop-py"
+    assert peers[0].host == "bdrop-py.local"
+    assert peers[0].port == 7717u16
+    assert peers[0].txt == "v=1 name=py-peer"
+    assert peers[0].ip == ""
+    assert parse_mdns_peers(pkt[0..pkt.len()], "_googlecast._tcp.local").len() == 0u64
+
+    // 116-byte legacy unicast reply (question echoed, same records).
+    let legacy = hex_decode("000084000001000100000002065f6264726f70045f746370056c6f63616c00000c0001c00c000c000100001194000b086264726f702d7079c00cc02f0010000100001194001103763d310c6e616d653d70792d70656572c02f00210001000000780011000000001e25086264726f702d7079c018") ?? []
+    let lp = parse_mdns_peers(legacy[0..legacy.len()], SERVICE_TYPE)
+    assert lp.len() == 1u64
+    assert lp[0].name == "bdrop-py"
+    assert lp[0].port == 7717u16
+
+    // Truncated and empty packets never panic.
+    assert parse_mdns_peers(pkt[0..5u64], SERVICE_TYPE).len() == 0u64
+    assert parse_mdns_peers([], SERVICE_TYPE).len() == 0u64
+    assert parse_mdns_peers(pkt[0..40u64], SERVICE_TYPE).len() == 0u64
+}
+
+test "mdns names compare case-insensitively" {
+    assert eq_ignore_case("_bdrop._tcp.local", "_BDROP._TCP.LOCAL")
+    assert !eq_ignore_case("_bdrop._tcp.local", "_bdrop._udp.local")
+    assert first_label("bdrop-py._bdrop._tcp.local") == "bdrop-py"
+    assert first_label("plain") == "plain"
+}
+
+test "pairing rotation on expiry and failed attempts" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let p = Pairing { pin: "123456", token: "0123456789abcdef0123456789abcdef", created_ms: 1000u64 }
+        assert !pairing_expired(p, 1000u64)
+        assert !pairing_expired(p, 1000u64 + PAIRING_TTL_MS - 1u64)
+        assert pairing_expired(p, 1000u64 + PAIRING_TTL_MS)
+        assert !should_rotate_pairing(p, 2000u64, 0u64)
+        assert !should_rotate_pairing(p, 2000u64, MAX_PIN_FAILURES - 1u64)
+        assert should_rotate_pairing(p, 2000u64, MAX_PIN_FAILURES)
+        assert should_rotate_pairing(p, 1000u64 + PAIRING_TTL_MS, 0u64)
+
+        std.sys.Fs.make_dir_all("/state") catch { std.sys.IoError { .. } => assert false }
+        let fresh = rotate_pairing("/state", 5000u64) ?? p
+        assert valid_pairing(fresh)
+        assert fresh.created_ms == 5000u64
+        let loaded = load_pairing("/state") ?? p
+        assert loaded.token == fresh.token
+        assert loaded.pin == fresh.pin
+
+        let again = rotate_pairing("/state", 6000u64) ?? p
+        assert again.created_ms == 6000u64
+        assert valid_pairing(again)
+        let kept = load_or_rotate_pairing("/state", 6000u64, 0u64) ?? p
+        assert kept.created_ms == 6000u64
+        assert kept.token == again.token
+        assert kept.pin == again.pin
+
+        let rotated = load_or_rotate_pairing("/state", 6000u64 + PAIRING_TTL_MS, 0u64) ?? p
+        assert rotated.created_ms == 6000u64 + PAIRING_TTL_MS
+        assert valid_pairing(rotated)
+
+        let by_failures = load_or_rotate_pairing("/state", 6000u64 + PAIRING_TTL_MS + 1u64, MAX_PIN_FAILURES) ?? p
+        assert by_failures.created_ms == 6000u64 + PAIRING_TTL_MS + 1u64
+        assert valid_pairing(by_failures)
+    }
+}

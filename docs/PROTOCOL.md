@@ -552,18 +552,50 @@ over multiple streams/connections; nothing in the wire contract changes.
 1. `bdrop serve` loads `<state_dir>/pairing.json` or generates a fresh
    `pin` (6 digits) and `token` (32 hex) and writes it atomically. It prints
    both on startup; `bdrop info` prints them again.
-2. The QR payload is
-   `bdrop://<host>:<port>/?fp=<fingerprint>&t=<pairing_token>`
-   (`fp` omitted while TLS is off, `t` omitted only if pairing is disabled).
-   The web UI accepts the token from `?t=` or `#pair=` and stores it in
-   `localStorage`.
+2. The QR payload is the pairing URL
+   `http://<host>:<port>/?t=<pairing_token>` with `&fp=<fingerprint>` appended
+   when TLS is on (`t` omitted only if pairing is disabled). It is an
+   `http://` URL so a phone camera opens the web UI directly; the web UI
+   accepts the token from `?t=` or `#pair=` and stores it in `localStorage`.
 3. Clients send `Authorization: Bearer <pin-or-token>` on every control
    request. `bdrop send` resolves the token from `--token`, then
    `BDROP_TOKEN`, then `<state_dir>/pairing.json` (so a send on the daemon
    machine works without flags).
 4. The server compares in constant time and answers `401 unauthorized` on
    mismatch.
-5. S4 adds PIN rotation/expiry and the TLS certificate fingerprint in `fp`.
+5. PIN rotation: a pairing record is rotated after `PAIRING_TTL_MS` (24 h) or
+   after `MAX_PIN_FAILURES` (5) failed attempts (`rotate_pairing`,
+   `load_or_rotate_pairing` in `pairing.blood`). The TLS certificate
+   fingerprint rides in `fp` once S1 turns TLS on.
+
+### 6.1 Discovery (mDNS / DNS-SD)
+
+`discovery.blood` announces and browses the service `_bdrop._tcp.local` on
+224.0.0.251:5353:
+
+| Record | Owner | Data |
+|---|---|---|
+| PTR | `_bdrop._tcp.local` | `<instance>._bdrop._tcp.local` |
+| SRV | `<instance>._bdrop._tcp.local` | priority 0, weight 0, port (default 7717), target `<host>` |
+| TXT | `<instance>._bdrop._tcp.local` | `v=1` plus optional `name=<device>` |
+| A | `<host>` | the LAN IPv4 address |
+
+- Instance label: `bdrop-<device>`; host: `<device>.local`.
+- The LAN address is the first RFC 1918 address from
+  `std.sys.Net.local_addrs()`, skipping loopback and 169.254/16 (Tailscale
+  link-local on this laptop); see `pick_lan_ipv4`.
+- `browse(timeout_ms)` sends a PTR query with the QU bit from an ephemeral UDP
+  socket (`IP_MULTICAST_IF` set to the LAN address) and collects unicast
+  replies; `advertise_open` / `advertise_announce` / `advertise_poll` /
+  `advertise_close` run the responder on port 5353 (Windows: `ws2_32` FFI
+  socket with `SO_REUSEADDR`, because the DNS Client service already owns
+  5353 and `std.sys.Net.bind` sets `SO_EXCLUSIVEADDRUSE`).
+- QR: `qr_payload(host, port, fingerprint, token)` builds the pairing URL;
+  `qr_matrix` / `qr_svg` / `qr_png` / `qr_terminal` render it (byte mode, ECC
+  M, versions 1-10, up to 213 bytes).
+- Firewall: inbound TCP 7717 (and UDP 5353 for peer discovery) must be allowed
+  on the active network profile; the daemon must bind `0.0.0.0` (S1) for a
+  phone to reach it.
 
 ## 7. Error codes
 
@@ -620,7 +652,7 @@ and the server answers `400 unsupported_protocol` for other values.
 | S1 Transport | TLS 1.3 + HTTP/2 listener, SSE/WebSocket `/api/events`, `Range` downloads, `tls: true` + `fingerprint` in `/api/info`. |
 | S2 Transfer engine | Parallel chunk streams, pipelining, backpressure; same endpoints and acks. |
 | S3 Compression | `compression: "zstd"` per-chunk frames and `"jxl"` lossless JPEG recompression; `hash`/`original_size` keep covering the original bytes. Implemented in `compress.blood` (3.7); manifest validation + receive path wiring is the remaining integration step. |
-| S4 Discovery & pairing | mDNS `_bdrop._tcp.local`, QR rendering, PIN rotation/expiry, cert fingerprint in `fp`. |
+| S4 Discovery & pairing | **Landed:** mDNS `_bdrop._tcp.local` announce/browse, QR encoder + SVG/PNG/terminal renderers, `http://` pairing URL, PIN rotation/expiry. Open: cert fingerprint in `fp` (with S1 TLS), `bdrop discover` CLI wiring (S6). |
 | S5 Web UI | Richer UI over the same API; QR pairing link. |
 | S6 CLI & store | `bdrop receive`, `bdrop discover`, journaled history. |
 | S7 Bench & tests | Harness and results; no protocol change. |

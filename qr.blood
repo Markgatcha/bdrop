@@ -1,0 +1,790 @@
+namespace bdrop
+
+// Byte-mode QR encoder, ECC level M, versions 1..10. Pure Blood, no dependencies.
+// Matrix layout matches ISO/IEC 18004 and was cross-checked against segno 1.6.6.
+
+pub fn capacity_bytes(version: u32) -> u32 {
+    match version {
+        1u32 => 14u32,
+        2u32 => 26u32,
+        3u32 => 42u32,
+        4u32 => 62u32,
+        5u32 => 84u32,
+        6u32 => 106u32,
+        7u32 => 122u32,
+        8u32 => 152u32,
+        9u32 => 180u32,
+        10u32 => 213u32,
+        _ => 0u32,
+    }
+}
+
+pub fn version_for(payload_len: u32) -> u32 {
+    let v: u32 = 1u32
+    while v <= 10u32 {
+        if capacity_bytes(v) >= payload_len { return v }
+        v = v + 1u32
+    }
+    0u32
+}
+
+pub fn matrix_size(version: u32) -> u32 {
+    17u32 + 4u32 * version
+}
+
+priv fn gf_mul(a: u8, b: u8) -> u8 {
+    let p: u32 = 0u32
+    let x: u32 = a.to_u32()
+    let y: u32 = b.to_u32()
+    let i: u32 = 0u32
+    while i < 8u32 {
+        if (y & 1u32) != 0u32 { p = p ^ x }
+        let hi: u32 = x & 0x80u32
+        x = (x << 1u32) & 0xffu32
+        if hi != 0u32 { x = x ^ 0x1du32 }
+        y = y >> 1u32
+        i = i + 1u32
+    }
+    p.to_u8()
+}
+
+priv fn rs_divisor(degree: u32) -> Vec<u8> {
+    let result: Vec<u8> = Vec.with_capacity<u8>(degree.to_u64())
+    let i: u32 = 0u32
+    while i + 1u32 < degree {
+        result.push(0u8)
+        i = i + 1u32
+    }
+    result.push(1u8)
+    let root: u8 = 1u8
+    let k: u32 = 0u32
+    while k < degree {
+        let j: u32 = 0u32
+        while j < degree {
+            result[j] = gf_mul(result[j], root)
+            if j + 1u32 < degree {
+                result[j] = result[j] ^ result[j + 1u32]
+            }
+            j = j + 1u32
+        }
+        root = gf_mul(root, 2u8)
+        k = k + 1u32
+    }
+    result
+}
+
+priv fn rs_remainder(data: [u8], divisor: [u8]) -> Vec<u8> {
+    let n: u32 = divisor.len().to_u32()
+    let result: Vec<u8> = Vec.with_capacity<u8>(n.to_u64())
+    let i: u32 = 0u32
+    while i < n {
+        result.push(0u8)
+        i = i + 1u32
+    }
+    for b in data {
+        let factor: u8 = b ^ result[0]
+        let j: u32 = 0u32
+        while j + 1u32 < n {
+            result[j] = result[j + 1u32]
+            j = j + 1u32
+        }
+        result[n - 1u32] = 0u8
+        let m: u32 = 0u32
+        while m < n {
+            result[m] = result[m] ^ gf_mul(divisor[m], factor)
+            m = m + 1u32
+        }
+    }
+    result
+}
+
+priv fn ec_len(version: u32) -> u32 {
+    match version {
+        1u32 => 10u32,
+        2u32 => 16u32,
+        3u32 => 26u32,
+        4u32 => 18u32,
+        5u32 => 24u32,
+        6u32 => 16u32,
+        7u32 => 18u32,
+        8u32 => 22u32,
+        9u32 => 22u32,
+        10u32 => 26u32,
+        _ => 0u32,
+    }
+}
+
+priv fn block_count(version: u32) -> u32 {
+    match version {
+        1u32 => 1u32,
+        2u32 => 1u32,
+        3u32 => 1u32,
+        4u32 => 2u32,
+        5u32 => 2u32,
+        6u32 => 4u32,
+        7u32 => 4u32,
+        8u32 => 4u32,
+        9u32 => 5u32,
+        10u32 => 5u32,
+        _ => 0u32,
+    }
+}
+
+priv fn block_data_len(version: u32, index: u32) -> u32 {
+    match version {
+        1u32 => 16u32,
+        2u32 => 28u32,
+        3u32 => 44u32,
+        4u32 => 32u32,
+        5u32 => 43u32,
+        6u32 => 27u32,
+        7u32 => 31u32,
+        8u32 => if index < 2u32 { 38u32 } else { 39u32 },
+        9u32 => if index < 3u32 { 36u32 } else { 37u32 },
+        10u32 => if index < 4u32 { 43u32 } else { 44u32 },
+        _ => 0u32,
+    }
+}
+
+priv fn build_codewords(payload: [u8], version: u32) -> Vec<u8> {
+    let bits: Vec<u8> = Vec.new<u8>()
+    bits.push(0u8)
+    bits.push(1u8)
+    bits.push(0u8)
+    bits.push(0u8)
+    let count_bits: u32 = if version <= 9u32 { 8u32 } else { 16u32 }
+    let n: u32 = payload.len().to_u32()
+    let i: u32 = count_bits
+    while i > 0u32 {
+        i = i - 1u32
+        bits.push(((n >> i) & 1u32).to_u8())
+    }
+    for b in payload {
+        let k: u32 = 8u32
+        while k > 0u32 {
+            k = k - 1u32
+            bits.push(((b.to_u32() >> k) & 1u32).to_u8())
+        }
+    }
+    let total_data: u32 = 0u32
+    let bi: u32 = 0u32
+    while bi < block_count(version) {
+        total_data = total_data + block_data_len(version, bi)
+        bi = bi + 1u32
+    }
+    let cap_bits: u32 = total_data * 8u32
+    let t: u32 = 0u32
+    while t < 4u32 && bits.len().to_u32() < cap_bits {
+        bits.push(0u8)
+        t = t + 1u32
+    }
+    while (bits.len().to_u32() % 8u32) != 0u32 {
+        bits.push(0u8)
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(total_data.to_u64())
+    let idx: u32 = 0u32
+    while idx < bits.len().to_u32() {
+        let v: u32 = 0u32
+        let k: u32 = 0u32
+        while k < 8u32 {
+            v = (v << 1u32) | bits[(idx + k).to_u64()].to_u32()
+            k = k + 1u32
+        }
+        out.push(v.to_u8())
+        idx = idx + 8u32
+    }
+    let pad: u8 = 0xecu8
+    while out.len().to_u32() < total_data {
+        out.push(pad)
+        if pad == 0xecu8 { pad = 0x11u8 } else { pad = 0xecu8 }
+    }
+    out
+}
+
+priv fn interleave(data: Vec<u8>, version: u32) -> Vec<u8> {
+    let nb: u32 = block_count(version)
+    let ecn: u32 = ec_len(version)
+    let div: Vec<u8> = rs_divisor(ecn)
+    let blocks: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let ecs: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let off: u32 = 0u32
+    let b: u32 = 0u32
+    while b < nb {
+        let dl: u32 = block_data_len(version, b)
+        let blk: Vec<u8> = Vec.with_capacity<u8>(dl.to_u64())
+        let j: u32 = 0u32
+        while j < dl {
+            blk.push(data[(off + j).to_u64()])
+            j = j + 1u32
+        }
+        off = off + dl
+        let ec: Vec<u8> = rs_remainder(blk.view_of(), div.view_of())
+        blocks.push(move blk)
+        ecs.push(move ec)
+        b = b + 1u32
+    }
+    let out: Vec<u8> = Vec.new<u8>()
+    let i: u32 = 0u32
+    let maxdl: u32 = block_data_len(version, nb - 1u32)
+    while i < maxdl {
+        let b2: u32 = 0u32
+        while b2 < nb {
+            if i < block_data_len(version, b2) {
+                out.push(blocks[b2.to_u64()][i.to_u64()])
+            }
+            b2 = b2 + 1u32
+        }
+        i = i + 1u32
+    }
+    let e: u32 = 0u32
+    while e < ecn {
+        let b3: u32 = 0u32
+        while b3 < nb {
+            out.push(ecs[b3.to_u64()][e.to_u64()])
+            b3 = b3 + 1u32
+        }
+        e = e + 1u32
+    }
+    out
+}
+
+priv struct Matrix {
+    size: u32,
+    modules: Vec<u8>,
+    is_fn: Vec<u8>,
+}
+
+priv fn m_new(size: u32) -> Matrix {
+    let n: u64 = (size * size).to_u64()
+    let modules: Vec<u8> = Vec.with_capacity<u8>(n)
+    let is_fn: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u32 = 0u32
+    while i < size * size {
+        modules.push(0u8)
+        is_fn.push(0u8)
+        i = i + 1u32
+    }
+    Matrix { size, modules, is_fn }
+}
+
+priv fn set_fn(mut m: Matrix, x: u32, y: u32, dark: bool) {
+    let idx: u64 = (y * m.size + x).to_u64()
+    m.modules[idx] = if dark { 1u8 } else { 0u8 }
+    m.is_fn[idx] = 1u8
+}
+
+priv fn mark_fn(mut m: Matrix, x: u32, y: u32) {
+    let idx: u64 = (y * m.size + x).to_u64()
+    m.is_fn[idx] = 1u8
+}
+
+priv fn draw_timing(mut m: Matrix) {
+    let i: u32 = 0u32
+    while i < m.size {
+        let dark: bool = (i % 2u32) == 0u32
+        set_fn(mut m, 6u32, i, dark)
+        set_fn(mut m, i, 6u32, dark)
+        i = i + 1u32
+    }
+}
+
+priv fn draw_finder(mut m: Matrix, cx: u32, cy: u32) {
+    let dy: i32 = -4i32
+    while dy <= 4i32 {
+        let dx: i32 = -4i32
+        while dx <= 4i32 {
+            let x: i32 = cx.to_i32() + dx
+            let y: i32 = cy.to_i32() + dy
+            if x >= 0i32 && y >= 0i32 && x < m.size.to_i32() && y < m.size.to_i32() {
+                let ax: i32 = if dx < 0i32 { -dx } else { dx }
+                let ay: i32 = if dy < 0i32 { -dy } else { dy }
+                let dist: i32 = if ax > ay { ax } else { ay }
+                let dark: bool = dist != 2i32 && dist != 4i32
+                set_fn(mut m, x.to_u32(), y.to_u32(), dark)
+            }
+            dx = dx + 1i32
+        }
+        dy = dy + 1i32
+    }
+}
+
+priv fn align_centers(version: u32) -> Vec<u32> {
+    let c: Vec<u32> = Vec.new<u32>()
+    match version {
+        1u32 => (),
+        2u32 => { c.push(6u32); c.push(18u32) },
+        3u32 => { c.push(6u32); c.push(22u32) },
+        4u32 => { c.push(6u32); c.push(26u32) },
+        5u32 => { c.push(6u32); c.push(30u32) },
+        6u32 => { c.push(6u32); c.push(34u32) },
+        7u32 => { c.push(6u32); c.push(22u32); c.push(38u32) },
+        8u32 => { c.push(6u32); c.push(24u32); c.push(42u32) },
+        9u32 => { c.push(6u32); c.push(26u32); c.push(46u32) },
+        10u32 => { c.push(6u32); c.push(28u32); c.push(50u32) },
+        _ => (),
+    }
+    c
+}
+
+priv fn draw_alignment(mut m: Matrix, version: u32) {
+    let centers: Vec<u32> = align_centers(version)
+    let n: u32 = centers.len().to_u32()
+    let i: u32 = 0u32
+    while i < n {
+        let j: u32 = 0u32
+        while j < n {
+            let cx: u32 = centers[i.to_u64()]
+            let cy: u32 = centers[j.to_u64()]
+            let skip: bool = (i == 0u32 && j == 0u32) || (i == 0u32 && j == n - 1u32) || (i == n - 1u32 && j == 0u32)
+            if !skip {
+                let dy: i32 = -2i32
+                while dy <= 2i32 {
+                    let dx: i32 = -2i32
+                    while dx <= 2i32 {
+                        let ax: i32 = if dx < 0i32 { -dx } else { dx }
+                        let ay: i32 = if dy < 0i32 { -dy } else { dy }
+                        let dist: i32 = if ax > ay { ax } else { ay }
+                        set_fn(mut m, (cx.to_i32() + dx).to_u32(), (cy.to_i32() + dy).to_u32(), dist != 1i32)
+                        dx = dx + 1i32
+                    }
+                    dy = dy + 1i32
+                }
+            }
+            j = j + 1u32
+        }
+        i = i + 1u32
+    }
+}
+
+priv fn reserve_format(mut m: Matrix) {
+    let size: u32 = m.size
+    let k: u32 = 0u32
+    while k < 9u32 {
+        mark_fn(mut m, 8u32, k)
+        mark_fn(mut m, k, 8u32)
+        k = k + 1u32
+    }
+    let k2: u32 = 0u32
+    while k2 < 8u32 {
+        mark_fn(mut m, size - 1u32 - k2, 8u32)
+        mark_fn(mut m, 8u32, size - 1u32 - k2)
+        k2 = k2 + 1u32
+    }
+}
+
+priv fn reserve_version(mut m: Matrix, version: u32) {
+    if version < 7u32 { return }
+    let size: u32 = m.size
+    let i: u32 = 0u32
+    while i < 6u32 {
+        let r: u32 = 0u32
+        while r < 3u32 {
+            mark_fn(mut m, size - 11u32 + r, i)
+            mark_fn(mut m, i, size - 11u32 + r)
+            r = r + 1u32
+        }
+        i = i + 1u32
+    }
+}
+
+priv fn draw_format(mut m: Matrix, mask: u32) {
+    let data: u32 = mask
+    let rem: u32 = data
+    let i: u32 = 0u32
+    while i < 10u32 {
+        rem = (rem << 1u32) ^ ((rem >> 9u32) * 0x537u32)
+        i = i + 1u32
+    }
+    let bits: u32 = ((data << 10u32) | rem) ^ 0x5412u32
+    let size: u32 = m.size
+    let k: u32 = 0u32
+    while k < 6u32 {
+        set_fn(mut m, 8u32, k, ((bits >> k) & 1u32) != 0u32)
+        k = k + 1u32
+    }
+    set_fn(mut m, 8u32, 7u32, ((bits >> 6u32) & 1u32) != 0u32)
+    set_fn(mut m, 8u32, 8u32, ((bits >> 7u32) & 1u32) != 0u32)
+    set_fn(mut m, 7u32, 8u32, ((bits >> 8u32) & 1u32) != 0u32)
+    let k2: u32 = 9u32
+    while k2 < 15u32 {
+        set_fn(mut m, 14u32 - k2, 8u32, ((bits >> k2) & 1u32) != 0u32)
+        k2 = k2 + 1u32
+    }
+    let k3: u32 = 0u32
+    while k3 < 8u32 {
+        set_fn(mut m, size - 1u32 - k3, 8u32, ((bits >> k3) & 1u32) != 0u32)
+        k3 = k3 + 1u32
+    }
+    let k4: u32 = 8u32
+    while k4 < 15u32 {
+        set_fn(mut m, 8u32, size - 15u32 + k4, ((bits >> k4) & 1u32) != 0u32)
+        k4 = k4 + 1u32
+    }
+    set_fn(mut m, 8u32, size - 8u32, true)
+}
+
+priv fn draw_version(mut m: Matrix, version: u32) {
+    if version < 7u32 { return }
+    let rem: u32 = version
+    let i: u32 = 0u32
+    while i < 12u32 {
+        rem = (rem << 1u32) ^ ((rem >> 11u32) * 0x1f25u32)
+        i = i + 1u32
+    }
+    let bits: u32 = (version << 12u32) | rem
+    let k: u32 = 0u32
+    while k < 18u32 {
+        let bit: bool = ((bits >> k) & 1u32) != 0u32
+        let a: u32 = m.size - 11u32 + (k % 3u32)
+        let b: u32 = k / 3u32
+        set_fn(mut m, a, b, bit)
+        set_fn(mut m, b, a, bit)
+        k = k + 1u32
+    }
+}
+
+priv fn draw_codewords(mut m: Matrix, codewords: [u8]) {
+    let size: u32 = m.size
+    let total_bits: u32 = codewords.len().to_u32() * 8u32
+    let i: u32 = 0u32
+    let right: i32 = size.to_i32() - 1i32
+    while right >= 1i32 {
+        let r: i32 = if right == 6i32 { 5i32 } else { right }
+        let vert: u32 = 0u32
+        while vert < size {
+            let j: u32 = 0u32
+            while j < 2u32 {
+                let x: i32 = r - j.to_i32()
+                let upward: bool = ((r + 1i32) & 2i32) == 0i32
+                let y: u32 = if upward { size - 1u32 - vert } else { vert }
+                let idx: u64 = (y * size + x.to_u32()).to_u64()
+                if m.is_fn[idx] == 0u8 {
+                    let bit: u8 = if i < total_bits {
+                        let cw: u8 = codewords[(i / 8u32).to_u64()]
+                        ((cw.to_u32() >> (7u32 - (i % 8u32))) & 1u32).to_u8()
+                    } else { 0u8 }
+                    m.modules[idx] = bit
+                    i = i + 1u32
+                }
+                j = j + 1u32
+            }
+            vert = vert + 1u32
+        }
+        right = r - 2i32
+    }
+}
+
+priv fn mask_bit(mask: u32, x: u32, y: u32) -> bool {
+    match mask {
+        0u32 => ((x + y) % 2u32) == 0u32,
+        1u32 => (y % 2u32) == 0u32,
+        2u32 => (x % 3u32) == 0u32,
+        3u32 => ((x + y) % 3u32) == 0u32,
+        4u32 => (((y / 2u32) + (x / 3u32)) % 2u32) == 0u32,
+        5u32 => (((x * y) % 2u32) + ((x * y) % 3u32)) == 0u32,
+        6u32 => ((((x * y) % 2u32) + ((x * y) % 3u32)) % 2u32) == 0u32,
+        7u32 => ((((x + y) % 2u32) + ((x * y) % 3u32)) % 2u32) == 0u32,
+        _ => false,
+    }
+}
+
+priv fn apply_mask(mut m: Matrix, mask: u32) {
+    let y: u32 = 0u32
+    while y < m.size {
+        let x: u32 = 0u32
+        while x < m.size {
+            let idx: u64 = (y * m.size + x).to_u64()
+            if m.is_fn[idx] == 0u8 && mask_bit(mask, x, y) {
+                m.modules[idx] = m.modules[idx] ^ 1u8
+            }
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+}
+
+priv fn hist_add(mut hist: [u32; 7], runlen: u32, size: u32) {
+    let len: u32 = runlen
+    if hist[0] == 0u32 { len = len + size }
+    let i: u32 = 6u32
+    while i > 0u32 {
+        hist[i] = hist[i - 1u32]
+        i = i - 1u32
+    }
+    hist[0] = len
+}
+
+priv fn hist_count(hist: [u32; 7]) -> u32 {
+    let n: u32 = hist[1]
+    let core: bool = n > 0u32 && hist[2] == n && hist[4] == n && hist[5] == n && hist[3] == n * 3u32
+    let c: u32 = 0u32
+    if core && hist[0] >= n * 4u32 && hist[6] >= n { c = c + 1u32 }
+    if core && hist[6] >= n * 4u32 && hist[0] >= n { c = c + 1u32 }
+    c
+}
+
+priv fn line_score(seq: [u8], size: u32) -> u32 {
+    let score: u32 = 0u32
+    let hist: [u32; 7] = [0u32; 7]
+    let runcolor: u8 = 0u8
+    let runx: u32 = 0u32
+    for b in seq {
+        if b == runcolor {
+            runx = runx + 1u32
+            if runx == 5u32 { score = score + 3u32 } else if runx > 5u32 { score = score + 1u32 }
+        } else {
+            hist_add(mut hist, runx, size)
+            if runcolor == 0u8 { score = score + hist_count(hist) * 40u32 }
+            runcolor = b
+            runx = 1u32
+        }
+    }
+    if runcolor != 0u8 {
+        hist_add(mut hist, runx, size)
+        runx = 0u32
+    }
+    runx = runx + size
+    hist_add(mut hist, runx, size)
+    score = score + hist_count(hist) * 40u32
+    score
+}
+
+priv fn penalty(m: Matrix) -> u32 {
+    let size: u32 = m.size
+    let score: u32 = 0u32
+    let row: Vec<u8> = Vec.with_capacity<u8>(size.to_u64())
+    let col: Vec<u8> = Vec.with_capacity<u8>(size.to_u64())
+    let y: u32 = 0u32
+    while y < size {
+        row.clear()
+        col.clear()
+        let x: u32 = 0u32
+        while x < size {
+            row.push(m.modules[(y * size + x).to_u64()])
+            col.push(m.modules[(x * size + y).to_u64()])
+            x = x + 1u32
+        }
+        score = score + line_score(row.view_of(), size)
+        score = score + line_score(col.view_of(), size)
+        y = y + 1u32
+    }
+    let by: u32 = 0u32
+    while by + 1u32 < size {
+        let bx: u32 = 0u32
+        while bx + 1u32 < size {
+            let c: u8 = m.modules[(by * size + bx).to_u64()]
+            if m.modules[(by * size + bx + 1u32).to_u64()] == c
+                && m.modules[((by + 1u32) * size + bx).to_u64()] == c
+                && m.modules[((by + 1u32) * size + bx + 1u32).to_u64()] == c {
+                score = score + 3u32
+            }
+            bx = bx + 1u32
+        }
+        by = by + 1u32
+    }
+    let dark: u32 = 0u32
+    let i: u32 = 0u32
+    while i < size * size {
+        if m.modules[i.to_u64()] == 1u8 { dark = dark + 1u32 }
+        i = i + 1u32
+    }
+    let total: u32 = size * size
+    let a: i32 = (dark * 20u32).to_i32() - (total * 10u32).to_i32()
+    let adiff: u32 = (if a < 0i32 { -a } else { a }).to_u32()
+    let k: u32 = (adiff + total - 1u32) / total - 1u32
+    score = score + k * 10u32
+    score
+}
+
+priv fn base_matrix(version: u32, codewords: [u8]) -> Matrix {
+    let size: u32 = matrix_size(version)
+    let m: Matrix = m_new(size)
+    draw_timing(mut m)
+    draw_finder(mut m, 3u32, 3u32)
+    draw_finder(mut m, size - 4u32, 3u32)
+    draw_finder(mut m, 3u32, size - 4u32)
+    draw_alignment(mut m, version)
+    reserve_format(mut m)
+    reserve_version(mut m, version)
+    draw_format(mut m, 0u32)
+    draw_version(mut m, version)
+    draw_codewords(mut m, codewords)
+    m
+}
+
+/// Encodes `payload` (UTF-8 bytes) at `version` with `mask` (0..7); returns the final
+/// matrix as `size * size` bytes (row-major, 1 = dark).
+pub fn encode_with_mask(payload: [u8], version: u32, mask: u32) -> Vec<u8> {
+    let data: Vec<u8> = build_codewords(payload, version)
+    let codewords: Vec<u8> = interleave(data, version)
+    let m: Matrix = base_matrix(version, codewords.view_of())
+    apply_mask(mut m, mask)
+    draw_format(mut m, mask)
+    m.modules
+}
+
+/// Encodes `payload` at `version`, picking the mask with the lowest penalty score.
+/// Returns (mask, matrix).
+pub fn encode_best(payload: [u8], version: u32) -> (u32, Vec<u8>) {
+    let data: Vec<u8> = build_codewords(payload, version)
+    let codewords: Vec<u8> = interleave(data, version)
+    let base: Matrix = base_matrix(version, codewords.view_of())
+    let best_mask: u32 = 0u32
+    let best_score: u32 = 0xffff_ffffu32
+    let mask: u32 = 0u32
+    while mask < 8u32 {
+        let cand: Matrix = Matrix {
+            size: base.size,
+            modules: base.modules.clone(),
+            is_fn: base.is_fn.clone(),
+        }
+        apply_mask(mut cand, mask)
+        draw_format(mut cand, mask)
+        let s: u32 = penalty(cand)
+        if s < best_score {
+            best_score = s
+            best_mask = mask
+        }
+        mask = mask + 1u32
+    }
+    let m: Matrix = Matrix {
+        size: base.size,
+        modules: base.modules.clone(),
+        is_fn: base.is_fn.clone(),
+    }
+    apply_mask(mut m, best_mask)
+    draw_format(mut m, best_mask)
+    (best_mask, m.modules)
+}
+
+// --- Rendering ----------------------------------------------------------------
+
+/// A rendered QR symbol: version, chosen mask, side length in modules and the
+/// row-major module matrix (1 = dark).
+pub struct QrCode {
+    pub version: u32,
+    pub mask: u32,
+    pub size: u32,
+    pub modules: Vec<u8>,
+}
+
+/// Encodes `text` (UTF-8, byte mode, ECC M) at the smallest version that fits.
+/// `None` when the payload is longer than 213 bytes (version 10 capacity).
+pub fn qr_matrix(text: str) -> Option<QrCode> {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let v: u32 = version_for(bytes.len().to_u32())
+    if v == 0u32 {
+        return .None
+    }
+    let (mask, modules) = encode_best(bytes.view_of(), v)
+    .Some(QrCode { version: v, mask, size: matrix_size(v), modules })
+}
+
+/// SVG markup for `text`: one `<rect>` per dark module, 8 px modules, 4-module quiet zone.
+pub fn qr_svg(text: str) -> Option<str> {
+    let q: QrCode = qr_matrix(text) ?? return .None
+    .Some(qr_svg_modules(q.modules, q.size, 8u32, 4u32))
+}
+
+/// PNG bytes for `text` (via `pkg/image`): 8 px modules, 4-module quiet zone.
+pub fn qr_png(text: str) -> Option<Vec<u8>> {
+    let q: QrCode = qr_matrix(text) ?? return .None
+    let png: Vec<u8> = qr_png_modules(q.modules, q.size, 8u32, 4u32) ?? return .None
+    .Some(png)
+}
+
+/// ANSI half-block rendering for a terminal: 2-module quiet zone, two module rows per text row.
+pub fn qr_terminal(text: str) -> Option<str> {
+    let q: QrCode = qr_matrix(text) ?? return .None
+    .Some(qr_terminal_modules(q.modules, q.size, 2u32))
+}
+
+priv fn qr_svg_modules(modules: Vec<u8>, size: u32, scale: u32, quiet: u32) -> str {
+    let dim: u32 = (size + quiet * 2u32) * scale
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ${dim} ${dim}\" shape-rendering=\"crispEdges\">")
+    out.push_str("<rect width=\"${dim}\" height=\"${dim}\" fill=\"#fff\"/>")
+    let y: u32 = 0u32
+    while y < size {
+        let x: u32 = 0u32
+        while x < size {
+            if modules[(y * size + x).to_u64()] == 1u8 {
+                let px: u32 = (x + quiet) * scale
+                let py: u32 = (y + quiet) * scale
+                out.push_str("<rect x=\"${px}\" y=\"${py}\" width=\"${scale}\" height=\"${scale}\" fill=\"#000\"/>")
+            }
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    out.push_str("</svg>")
+    out.into_str_lossy()
+}
+
+priv fn qr_png_modules(modules: Vec<u8>, size: u32, scale: u32, quiet: u32) -> Vec<u8> fails { image.Error } {
+    let dim: u32 = (size + quiet * 2u32) * scale
+    let pixels: Vec<u8> = Vec.with_capacity<u8>((dim * dim * 4u32).to_u64())
+    let y: u32 = 0u32
+    while y < dim {
+        let x: u32 = 0u32
+        while x < dim {
+            let mx: i32 = (x / scale).to_i32() - quiet.to_i32()
+            let my: i32 = (y / scale).to_i32() - quiet.to_i32()
+            let dark: bool = if mx >= 0i32 && my >= 0i32 && mx < size.to_i32() && my < size.to_i32() {
+                modules[(my.to_u32() * size + mx.to_u32()).to_u64()] == 1u8
+            } else { false }
+            let v: u8 = if dark { 0u8 } else { 255u8 }
+            pixels.push(v)
+            pixels.push(v)
+            pixels.push(v)
+            pixels.push(255u8)
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    let img: image.Image = image.Image { w: dim, h: dim, pixels }
+    image.png_encode(img)?
+}
+
+priv fn qr_push_halfblock(mut out: std.bytes.Bytes, top_dark: bool, bot_dark: bool) {
+    if top_dark && bot_dark {
+        out.push_byte(0xe2u8)
+        out.push_byte(0x96u8)
+        out.push_byte(0x88u8)
+    } else if top_dark && !bot_dark {
+        out.push_byte(0xe2u8)
+        out.push_byte(0x96u8)
+        out.push_byte(0x80u8)
+    } else if !top_dark && bot_dark {
+        out.push_byte(0xe2u8)
+        out.push_byte(0x96u8)
+        out.push_byte(0x84u8)
+    } else {
+        out.push_byte(0x20u8)
+    }
+}
+
+priv fn qr_terminal_modules(modules: Vec<u8>, size: u32, quiet: u32) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("\x1b[30;47m")
+    let total: u32 = size + quiet * 2u32
+    let y: u32 = 0u32
+    while y < total {
+        let y2: u32 = y + 1u32
+        let x: u32 = 0u32
+        while x < total {
+            let top_dark: bool = if y >= quiet && y < quiet + size && x >= quiet && x < quiet + size {
+                modules[((y - quiet) * size + (x - quiet)).to_u64()] == 1u8
+            } else { false }
+            let bot_dark: bool = if y2 >= quiet && y2 < quiet + size && x >= quiet && x < quiet + size {
+                modules[((y2 - quiet) * size + (x - quiet)).to_u64()] == 1u8
+            } else { false }
+            qr_push_halfblock(mut out, top_dark, bot_dark)
+            x = x + 1u32
+        }
+        out.push_byte(10u8)
+        y = y + 2u32
+    }
+    out.push_str("\x1b[0m")
+    out.into_str_lossy()
+}

@@ -3,8 +3,16 @@ Package {
     version: "0.1.0"
     entry: "bdrop.main"
     toolchain: "0.0.22"
+    ffi: Ffi {
+        symbols: [
+            "WSAStartup", "WSASocketW", "setsockopt", "bind", "sendto", "recvfrom",
+            "closesocket", "WSAGetLastError", "ioctlsocket",
+        ]
+        windows: Link { libs: ["ws2_32"] }
+    }
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "image", source: .Blood }
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

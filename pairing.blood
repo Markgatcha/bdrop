@@ -116,3 +116,50 @@ pub fn check_pairing_token(p: Pairing, presented: str) -> bool {
     }
     false
 }
+
+/// Lifetime of a pairing record before it should be rotated (24 hours).
+pub const PAIRING_TTL_MS: u64 = 24u64 * 60u64 * 60u64 * 1000u64
+
+/// Failed pairing attempts tolerated before the PIN must be rotated.
+pub const MAX_PIN_FAILURES: u64 = 5u64
+
+/// Whether `p` is at least `PAIRING_TTL_MS` old at `now_ms`.
+pub fn pairing_expired(p: Pairing, now_ms: u64) -> bool {
+    if now_ms <= p.created_ms {
+        return false
+    }
+    now_ms - p.created_ms >= PAIRING_TTL_MS
+}
+
+/// Whether the pairing record should be rotated: `failures` consecutive failed
+/// attempts reached `MAX_PIN_FAILURES`, or the record expired.
+pub fn should_rotate_pairing(p: Pairing, now_ms: u64, failures: u64) -> bool {
+    if failures >= MAX_PIN_FAILURES {
+        return true
+    }
+    pairing_expired(p, now_ms)
+}
+
+/// Generates a fresh PIN + QR token and persists it over `<state_dir>/pairing.json`.
+pub fn rotate_pairing(state_dir: str, now_ms: u64) -> Option<Pairing> needs { std.sys.Fs, std.sys.Random } {
+    let fresh = generate_pairing(now_ms)
+    if fresh is .None {
+        return .None
+    }
+    let p: Pairing = fresh ?? return .None
+    let json = std.json.encode(p)
+    std.sys.Fs.write_atomic(pairing_path(state_dir), json) catch { std.sys.IoError { .. } => return .None }
+    .Some(p)
+}
+
+/// Loads the pairing record, rotating it first when it is missing, malformed,
+/// expired or `failures` reached `MAX_PIN_FAILURES`.
+pub fn load_or_rotate_pairing(state_dir: str, now_ms: u64, failures: u64) -> Option<Pairing> needs { std.sys.Fs, std.sys.Random } {
+    let existing = load_pairing(state_dir)
+    if existing is .Some(p) {
+        if !should_rotate_pairing(p, now_ms, failures) {
+            return .Some(p)
+        }
+    }
+    rotate_pairing(state_dir, now_ms)
+}
