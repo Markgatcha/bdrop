@@ -160,6 +160,26 @@ test "pairing tokens and constant-time compare" {
     assert !valid_pairing(bad)
 }
 
+test "chunk header and accept decision round trip" {
+    let h0 = hash_bytes(b"first")
+    let h1 = hash_bytes(b"tail")
+    let m = Manifest { protocol: 1, name: "big.bin", size: CHUNK_SIZE + 5, mime: "application/octet-stream", chunk_size: CHUNK_SIZE, chunks: 2, hash: h0.clone(), tree_root: tree_root_of([h0.clone(), h1.clone()]), chunk_hashes: [h0.clone(), h1.clone()], compression: "none", original_size: CHUNK_SIZE + 5, sender: "tester", created_ms: 1 }
+    let c0 = chunk_header(m, "0123456789abcdef", 0)
+    assert c0.protocol == 1 && c0.id == "0123456789abcdef" && c0.chunk == 0
+    assert c0.offset == 0 && c0.size == CHUNK_SIZE && c0.hash == h0
+    let c1 = chunk_header(m, "0123456789abcdef", 1)
+    assert c1.offset == CHUNK_SIZE && c1.size == 5 && c1.hash == h1
+    let c1b: ChunkHeader = std.json.decode<ChunkHeader>(std.json.encode(c1)) ?? ChunkHeader { protocol: 0, id: "", chunk: 0, offset: 0, size: 0, hash: "" }
+    assert c1b.protocol == 1 && c1b.chunk == 1 && c1b.offset == CHUNK_SIZE && c1b.size == 5 && c1b.hash == h1
+
+    let a = accept_decision("0123456789abcdef", true)
+    assert a.protocol == 1 && a.id == "0123456789abcdef" && a.accept
+    let a2: Accept = std.json.decode<Accept>(std.json.encode(a)) ?? Accept { protocol: 0, id: "", accept: false }
+    assert a2.protocol == 1 && a2.id == "0123456789abcdef" && a2.accept
+    let r = accept_decision("0123456789abcdef", false)
+    assert !r.accept
+}
+
 test "compress seam passes none through and refuses unknown modes" {
     assert compression_supported("none")
     assert !compression_supported("zstd")

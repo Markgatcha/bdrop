@@ -123,6 +123,22 @@ pub struct OfferResponse {
     pub download_token: str,
 }
 
+/// Per-chunk framing metadata for chunk `chunk` of transfer `id`: the byte
+/// range `[offset, offset + size)` it occupies in the original file and the
+/// BLAKE3 leaf `hash` it must match. On the wire the index travels as
+/// `?chunk=<n>` or `X-Bdrop-Chunk: <n>` on `POST /api/upload/{id}` with the
+/// raw chunk bytes as the body; `chunk_header` derives this struct from a
+/// manifest for senders, parallel streams (S2) and compressed chunks (S3).
+@derive(std.Json)
+pub struct ChunkHeader {
+    pub protocol: u64,
+    pub id: str,
+    pub chunk: u64,
+    pub offset: u64,
+    pub size: u64,
+    pub hash: str,
+}
+
 /// `POST /api/upload/{id}` response for one accepted chunk.
 @derive(std.Json)
 pub struct ChunkAck {
@@ -136,6 +152,17 @@ pub struct ChunkAck {
     pub chunks: u64,
     pub complete: bool,
     pub status: str,
+}
+
+/// Accept/reject decision for an offered transfer. `POST /api/accept/{id}`
+/// and `POST /api/reject/{id}` take the transfer id in the path and accept
+/// this object as an optional JSON body (`accept: true` for the accept
+/// endpoint, `accept: false` for reject); the response is `TransferInfo`.
+@derive(std.Json)
+pub struct Accept {
+    pub protocol: u64,
+    pub id: str,
+    pub accept: bool,
 }
 
 /// One transfer as reported by `GET /api/transfers`, `GET /api/transfers/{id}`,
@@ -190,7 +217,8 @@ pub struct InfoResponse {
     pub transfers: u64,
 }
 
-/// Error body returned with every non-2xx JSON response.
+/// Error body returned with every non-2xx JSON response (the wire `Error`
+/// type: `{ protocol, error, message, status }`).
 @derive(std.Json)
 pub struct ErrorBody {
     pub protocol: u64,
@@ -560,4 +588,26 @@ pub fn validate_manifest(m: Manifest) -> Option<ValidationError> {
 /// Builds the error body for a non-2xx JSON response.
 pub fn error_body(status: u16, code: str, message: str) -> ErrorBody {
     ErrorBody { protocol: PROTOCOL_VERSION, error: code.clone(), message: message.clone(), status: status.to_u64() }
+}
+
+/// Framing metadata for chunk `index` of the transfer `id` described by `m`.
+pub fn chunk_header(m: Manifest, id: str, index: u64) -> ChunkHeader {
+    let leaf: str = ""
+    if index < m.chunk_hashes.len() {
+        leaf = m.chunk_hashes[index].clone()
+    }
+    ChunkHeader {
+        protocol: PROTOCOL_VERSION,
+        id: id.clone(),
+        chunk: index,
+        offset: index * m.chunk_size,
+        size: chunk_len(m.size, m.chunk_size, index),
+        hash: leaf,
+    }
+}
+
+/// Builds the accept (`accept == true`) or reject (`accept == false`)
+/// decision object for transfer `id`.
+pub fn accept_decision(id: str, accept: bool) -> Accept {
+    Accept { protocol: PROTOCOL_VERSION, id: id.clone(), accept }
 }

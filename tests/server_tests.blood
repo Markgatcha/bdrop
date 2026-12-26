@@ -184,6 +184,46 @@ test "chunk errors: hash mismatch, size mismatch, out of range, bad manifest" {
     }
 }
 
+test "accept body: optional Accept JSON is validated" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, BdropApp(move test_cfg(false), [], 1) } {
+        prep_dirs()
+        let m = build_manifest("decide.txt", b"decide me", "tester", 1)
+        let offer_json = std.json.encode(Offer { protocol: 1, manifest: m })
+        let r1 = http.call(.Post, "/api/offer", auth_json(), offer_json)
+        assert r1.status == 201
+        let or: OfferResponse = std.json.decode<OfferResponse>(body_text(r1)) ?? empty_offer_response()
+
+        let wrong_flag = std.json.encode(Accept { protocol: 1, id: or.id.clone(), accept: false })
+        let r2 = http.call(.Post, "/api/accept/${or.id}", auth_json(), wrong_flag)
+        assert r2.status == 400
+        assert body_text(r2).contains("bad_request")
+
+        let wrong_id = std.json.encode(Accept { protocol: 1, id: "ffffffffffffffff", accept: true })
+        let r3 = http.call(.Post, "/api/accept/${or.id}", auth_json(), wrong_id)
+        assert r3.status == 400
+        assert body_text(r3).contains("bad_request")
+
+        let r4 = http.call(.Post, "/api/accept/${or.id}", auth_json(), "{not json")
+        assert r4.status == 400
+        assert body_text(r4).contains("malformed_payload")
+
+        let wrong_proto = std.json.encode(Accept { protocol: 2, id: or.id.clone(), accept: true })
+        let r5 = http.call(.Post, "/api/accept/${or.id}", auth_json(), wrong_proto)
+        assert r5.status == 400
+        assert body_text(r5).contains("unsupported_protocol")
+
+        let ok_accept = std.json.encode(accept_decision(or.id.clone(), true))
+        let r6 = http.call(.Post, "/api/accept/${or.id}", auth_json(), ok_accept)
+        assert r6.status == 200
+        assert body_text(r6).contains("\"status\":\"accepted\"")
+
+        let ok_reject = std.json.encode(accept_decision(or.id.clone(), false))
+        let r7 = http.call(.Post, "/api/reject/${or.id}", auth_json(), ok_reject)
+        assert r7.status == 200
+        assert body_text(r7).contains("\"status\":\"rejected\"")
+    }
+}
+
 test "reject flow and empty file" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, BdropApp(move test_cfg(false), [], 1) } {
         prep_dirs()

@@ -476,7 +476,32 @@ fn handle_transfer_get(st: ServerState, id: str) -> http.Response {
     http.Response.json(200, transfer_info(t))
 }
 
-fn handle_accept(mut st: ServerState, id: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+fn check_accept_body(id: str, want_accept: bool, body: [u8]) -> Option<http.Response> {
+    if body.len == 0 {
+        return .None
+    }
+    let parsed: Option<Accept> = try { .Some(std.json.decode_bytes<Accept>(body)?) } catch { std.json.Bad { .. } => .None }
+    if parsed is .None {
+        return .Some(error_response(400, ERR_MALFORMED_PAYLOAD, "request body is not a valid Accept JSON document"))
+    }
+    let a: Accept = parsed ?? return .None
+    if a.protocol != PROTOCOL_VERSION {
+        return .Some(error_response(400, ERR_UNSUPPORTED_PROTOCOL, "unsupported protocol ${a.protocol} (expected ${PROTOCOL_VERSION})"))
+    }
+    if a.id != id {
+        return .Some(error_response(400, ERR_BAD_REQUEST, "Accept.id '${a.id}' does not match transfer id '${id}'"))
+    }
+    if a.accept != want_accept {
+        return .Some(error_response(400, ERR_BAD_REQUEST, "Accept.accept does not match this endpoint"))
+    }
+    .None
+}
+
+fn handle_accept(mut st: ServerState, id: str, body: [u8]) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let bad = check_accept_body(id, true, body)
+    if bad is .Some(resp) {
+        return resp
+    }
     if !is_valid_transfer_id(id) {
         return error_response(404, ERR_NOT_FOUND, "transfer '${id}' not found")
     }
@@ -499,7 +524,11 @@ fn handle_accept(mut st: ServerState, id: str) -> http.Response needs { std.sys.
     http.Response.json(200, transfer_info(t))
 }
 
-fn handle_reject(mut st: ServerState, id: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+fn handle_reject(mut st: ServerState, id: str, body: [u8]) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let bad = check_accept_body(id, false, body)
+    if bad is .Some(resp) {
+        return resp
+    }
     if !is_valid_transfer_id(id) {
         return error_response(404, ERR_NOT_FOUND, "transfer '${id}' not found")
     }
@@ -649,7 +678,7 @@ pub layer BdropApp(move cfg: ServerConfig, move loaded: Vec<Transfer>, started_m
                 if !pairing_ok(st.cfg, bearer) {
                     return error_response(401, ERR_UNAUTHORIZED, "pairing token required (Authorization: Bearer <PIN or QR token>)")
                 }
-                handle_accept(mut st, param0)
+                handle_accept(mut st, param0, body[0..body.len()])
             } })
         }
         if rid == 11 {
@@ -657,7 +686,7 @@ pub layer BdropApp(move cfg: ServerConfig, move loaded: Vec<Transfer>, started_m
                 if !pairing_ok(st.cfg, bearer) {
                     return error_response(401, ERR_UNAUTHORIZED, "pairing token required (Authorization: Bearer <PIN or QR token>)")
                 }
-                handle_reject(mut st, param0)
+                handle_reject(mut st, param0, body[0..body.len()])
             } })
         }
         error_response(404, ERR_NOT_FOUND, "route not found")

@@ -157,6 +157,68 @@ pending ──accept──▶ accepted ──first chunk──▶ receiving ─�
 - `rejected` — refused by the receiver; uploads answer `409 transfer_rejected`.
 - `failed` — verification or IO failure; uploads answer `409 transfer_failed`.
 
+### 3.4 Chunk framing (`ChunkHeader`)
+
+Each chunk is uploaded on its own request; its framing metadata is:
+
+```json
+{
+  "protocol": 1,
+  "id": "e6042ae295357b52",
+  "chunk": 1,
+  "offset": 4194304,
+  "size": 4194304,
+  "hash": "…64 hex leaf…"
+}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `protocol` | u64 | `1`. |
+| `id` | str | Transfer id (16 lowercase hex). |
+| `chunk` | u64 | Chunk index, `0 <= chunk < chunks`. |
+| `offset` | u64 | `chunk * chunk_size` — byte offset of the chunk in the original file. |
+| `size` | u64 | `chunk_len(size, chunk_size, chunk)` — `chunk_size` except for the last chunk. |
+| `hash` | str | `chunk_hashes[chunk]`, the BLAKE3 leaf the body must match. |
+
+On the wire the index travels as `?chunk=<n>` (or `X-Bdrop-Chunk: <n>`) on
+`POST /api/upload/{id}`; the request body is the raw chunk bytes and the
+response is a `ChunkAck` echoing `chunk`, `size` and `hash`.
+`chunk_header()` in `protocol.blood` derives this object from a manifest;
+S2 uses it to schedule parallel streams and S3 to describe compressed chunks
+(where the body length differs from `size`, which always counts original
+bytes).
+
+### 3.5 Accept decision (`Accept`)
+
+`POST /api/accept/{id}` and `POST /api/reject/{id}` take the transfer id in
+the path and accept an **optional** JSON body:
+
+```json
+{ "protocol": 1, "id": "e6042ae295357b52", "accept": true }
+```
+
+- `accept: true` is the accept endpoint, `accept: false` the reject endpoint.
+- An empty body is valid (the endpoint alone decides).
+- A non-empty body must decode as `Accept` (`400 malformed_payload`), carry
+  `protocol: 1` (`400 unsupported_protocol`), match the path id
+  (`400 bad_request`) and match the endpoint's decision (`400 bad_request`).
+- The response is the updated `TransferInfo`.
+
+### 3.6 Wire type names
+
+The shared contract in `protocol.blood` uses these names (the brief's
+`Error` is `ErrorBody` in Blood; `bdrop.Error` in `lib.blood` is the CLI
+error struct):
+
+| Brief name | Blood type | Used by |
+|---|---|---|
+| `Manifest` | `Manifest` | `Offer.manifest`, `TransferInfo` fields |
+| `ChunkHeader` | `ChunkHeader` | chunk upload framing (3.4) |
+| `Offer` | `Offer` | `POST /api/offer` request |
+| `Accept` | `Accept` | optional accept/reject body (3.5) |
+| `Error` | `ErrorBody` | every non-2xx JSON response |
+
 ## 4. Endpoints
 
 All JSON responses carry `"protocol": 1`. Errors use the `ErrorBody` shape:
@@ -394,13 +456,15 @@ tell a sender exactly what is left.
 
 Moves a `pending` transfer to `accepted` and returns its `TransferInfo`.
 Idempotent for `accepted`/`receiving`/`complete`. `409 conflict` for
-`rejected`/`failed`. `404 not_found` for unknown ids.
+`rejected`/`failed`. `404 not_found` for unknown ids. An optional `Accept`
+body (`accept: true`) is validated as described in 3.5.
 
 ### 4.9 `POST /api/reject/{id}` — pairing token
 
 Moves a `pending`/`accepted`/`receiving` transfer to `rejected`, removes its
 partial file and returns its `TransferInfo`. Idempotent for `rejected`.
-`409 conflict` for `complete`/`failed`.
+`409 conflict` for `complete`/`failed`. An optional `Accept` body
+(`accept: false`) is validated as described in 3.5.
 
 ### 4.10 Static web UI — no auth
 
@@ -457,8 +521,8 @@ over multiple streams/connections; nothing in the wire contract changes.
 
 | Code | HTTP | When |
 |---|---|---|
-| `bad_request` | 400 | Missing/invalid chunk index or malformed query. |
-| `malformed_payload` | 400 | Body is not a valid `Offer` JSON document. |
+| `bad_request` | 400 | Missing/invalid chunk index, malformed query, or `Accept` body that does not match the path/endpoint. |
+| `malformed_payload` | 400 | Body is not a valid `Offer` or `Accept` JSON document. |
 | `unsupported_protocol` | 400 | `protocol` is not `1`. |
 | `invalid_name` | 400 | File name fails `sanitize_name` (traversal, reserved, control bytes…). |
 | `invalid_manifest` | 400 | Chunk size, counts, hash format or `original_size` inconsistent. |

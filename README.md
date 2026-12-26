@@ -105,7 +105,7 @@ The full wire contract is in [docs/PROTOCOL.md](docs/PROTOCOL.md). Summary:
 | `GET /api/download/{id}?token=<t>` | download token | Download a completed file. |
 | `GET /api/events?since=<seq>` | pairing token | Progress events (`transfer.offered/accepted/progress/completed/failed/rejected`). |
 | `GET /api/transfers`, `GET /api/transfers/{id}` | pairing token | Transfer list / status (resume state). |
-| `POST /api/accept/{id}`, `POST /api/reject/{id}` | pairing token | Manual accept/reject for pending offers. |
+| `POST /api/accept/{id}`, `POST /api/reject/{id}` | pairing token | Manual accept/reject for pending offers (optional `Accept` JSON body). |
 | `GET /`, `/app.js`, `/style.css` | — | Web UI. |
 
 - **Chunks:** 4 MiB. **Hashes:** BLAKE3, 64-char lowercase hex.
@@ -123,8 +123,9 @@ The full wire contract is in [docs/PROTOCOL.md](docs/PROTOCOL.md). Summary:
 bdrop/
   package.blood, package.lock
   lib.blood            public API facade (VERSION, Error, now_ms, send_file_to, serve)
-  protocol.blood       wire types + validation: Manifest, Offer, OfferResponse, ChunkAck,
-                       TransferInfo, InfoResponse, ErrorBody, Event, error codes
+  protocol.blood       wire types + validation: Manifest, ChunkHeader, Offer, Accept,
+                       OfferResponse, ChunkAck, TransferInfo, InfoResponse, ErrorBody,
+                       Event, error codes
   transport.blood      HTTP app layer, JSON API, events, static web files (S1 seam)
   transfer.blood       sender/receiver state machines, resume, finalize (S2 seam)
   chunk.blood          chunking, BLAKE3 Merkle tree, verify, streaming file hash
@@ -146,11 +147,12 @@ blood check
 blood test
 ```
 
-19 tests cover the BLAKE3 vectors and streaming file hash, chunking and
-Merkle verification, manifest validation, name sanitization, JSON round trips,
-pairing tokens, the HTTP API (offer/upload/download/events/dedup/accept/reject
-and every error path) on an in-memory filesystem, and a real-filesystem
-`write_at` + finalize round trip.
+21 tests cover the BLAKE3 vectors and streaming file hash, chunking and
+Merkle verification, manifest validation, name sanitization, JSON round trips
+(including `ChunkHeader` and `Accept`), pairing tokens, the HTTP API
+(offer/upload/download/events/dedup/accept/reject, optional `Accept` body
+validation and every error path) on an in-memory filesystem, and a
+real-filesystem `write_at` + finalize round trip.
 
 ## Build notes
 
