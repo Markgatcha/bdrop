@@ -112,8 +112,8 @@ The web UI builds download links as
 | `hash` | str | BLAKE3 of the whole file (identical to `b3sum <file>`). |
 | `tree_root` | str | BLAKE3 Merkle root over `chunk_hashes` (see 3.2). |
 | `chunk_hashes` | [str] | BLAKE3 of each chunk in order; length must equal `chunks`. |
-| `compression` | str | `"none"` in the skeleton. `"zstd"` and `"jxl"` are reserved for S3 and always describe the original bytes via `hash`/`original_size`. |
-| `original_size` | u64 | Must equal `size` when `compression == "none"`. |
+| `compression` | str | `"none"`, `"zstd"` or `"jxl"` (see 3.7). `hash`/`original_size` always describe the original bytes. |
+| `original_size` | u64 | Must equal `size` when `compression` is `"none"` or `"zstd"`; for `"jxl"` it is the original JPEG length. |
 | `sender` | str | Sender device name (informational). |
 | `created_ms` | u64 | Sender wall clock, milliseconds since the Unix epoch. |
 
@@ -218,6 +218,54 @@ error struct):
 | `Offer` | `Offer` | `POST /api/offer` request |
 | `Accept` | `Accept` | optional accept/reject body (3.5) |
 | `Error` | `ErrorBody` | every non-2xx JSON response |
+
+### 3.7 Compression modes (`zstd`, `jxl`)
+
+`Manifest.compression` selects how the file's bytes travel. `hash` and
+`original_size` always describe the **original** bytes; `chunk_hashes` and
+`tree_root` always describe the bytes that are actually chunked on the wire.
+
+| `compression` | Wire bytes | `size` / `chunks` / `chunk_hashes` | `hash` / `original_size` |
+|---|---|---|---|
+| `"none"` | the file | the file | the file (`original_size == size`) |
+| `"zstd"` | per-chunk zstd frames (RFC 8878) | the original file: chunk `i` is `compress_chunk("zstd", chunk_i)` and must decode back to exactly `chunk_len(size, chunk_size, i)` bytes | the original file (`original_size == size`) |
+| `"jxl"` | one JPEG XL file: the whole JPEG losslessly transcoded (`cjxl --lossless_jpeg=1`) | the JXL bytes: `size` is the JXL length, chunks are 4 MiB slices of the JXL file | the original JPEG (`original_size` = JPEG length, `hash` = BLAKE3 of the JPEG) |
+
+**`zstd` (per chunk).** `compress_chunk("zstd", bytes)` returns one zstd
+frame; `decompress_chunk("zstd", frame, original_len)` returns the original
+chunk or `None` when the frame is corrupt or decodes to a different length.
+Chunk hashes, resume and dedup are unchanged: they cover the uncompressed
+chunk bytes, so a receiver verifies `BLAKE3(decompress(frame)) ==
+chunk_hashes[i]` and a sender resumes by `chunk_hashes` as usual. The
+upload body is the frame; `ChunkHeader.size` stays the original chunk length.
+
+**`jxl` (whole file).** Only JPEGs (magic `FF D8 FF`) are attempted.
+`jxl_encode(jpeg)` returns the JXL bytes only when `cjxl` succeeds and the
+JXL is strictly smaller than the JPEG (lossless JPEG transcoding, not a pixel
+re-encode); otherwise the sender falls back to `"none"`. On receive,
+`jxl_decode(jxl, original_len)` returns the JPEG bytes, which must match
+`hash` and `original_size`; a mismatch fails the transfer
+(`file_hash_mismatch`) rather than delivering wrong bytes. Because the JXL
+is a single byte stream, `size`, `chunks`, `chunk_hashes` and `tree_root`
+describe the JXL bytes while `hash` and `original_size` describe the JPEG.
+
+**Guards (both modes).** A non-JPEG input is never passed to `cjxl`
+(`--lossless_jpeg=1` exits 0 on non-JPEG input and silently produces a lossy
+VarDCT JXL). CMYK and truncated JPEGs make `cjxl` exit non-zero: the sender
+falls back to the original bytes. Tiny JPEGs whose JXL would be larger are
+skipped. Any tool failure (missing `cjxl`/`djxl`, non-zero exit, missing
+output) falls back to `"none"` on send and fails the transfer on receive.
+
+**Tools.** `cjxl` and `djxl` (libjxl 0.13.0) are resolved from
+`BDROP_CJXL` / `BDROP_DJXL`, then `PATH` (`where.exe`), then the WinGet
+libjxl package, then `bin/` beside the `bdrop` executable. `zstd` is built
+into Blood (`std.compress.zstd`) and needs no external tool.
+`compression_supported(mode)` reports `none`, `zstd` and `jxl`.
+
+**Manifest validation.** `validate_manifest` in `protocol.blood` still
+accepts only `"none"` in the skeleton; enabling `"zstd"`/`"jxl"` there (and
+the matching receive path in `transfer.blood` / `transport.blood`) is the
+integration step for the transfer seams.
 
 ## 4. Endpoints
 
@@ -526,7 +574,7 @@ over multiple streams/connections; nothing in the wire contract changes.
 | `unsupported_protocol` | 400 | `protocol` is not `1`. |
 | `invalid_name` | 400 | File name fails `sanitize_name` (traversal, reserved, control bytes…). |
 | `invalid_manifest` | 400 | Chunk size, counts, hash format or `original_size` inconsistent. |
-| `unsupported_compression` | 400 | `compression` is not `"none"` in this build. |
+| `unsupported_compression` | 400 | `compression` is not one of `"none"`, `"zstd"`, `"jxl"` (the skeleton's `validate_manifest` still accepts only `"none"` until the transfer seams wire S3 in). |
 | `manifest_mismatch` | 400 | `tree_root` does not match `chunk_hashes`. |
 | `unauthorized` | 401 | Missing or wrong pairing token, or missing download token. |
 | `forbidden` | 403 | Download token does not match the transfer. |
@@ -571,7 +619,7 @@ and the server answers `400 unsupported_protocol` for other values.
 |---|---|
 | S1 Transport | TLS 1.3 + HTTP/2 listener, SSE/WebSocket `/api/events`, `Range` downloads, `tls: true` + `fingerprint` in `/api/info`. |
 | S2 Transfer engine | Parallel chunk streams, pipelining, backpressure; same endpoints and acks. |
-| S3 Compression | `compression: "zstd"` per-chunk frames and `"jxl"` lossless JPEG recompression; `hash`/`original_size` keep covering the original bytes. |
+| S3 Compression | `compression: "zstd"` per-chunk frames and `"jxl"` lossless JPEG recompression; `hash`/`original_size` keep covering the original bytes. Implemented in `compress.blood` (3.7); manifest validation + receive path wiring is the remaining integration step. |
 | S4 Discovery & pairing | mDNS `_bdrop._tcp.local`, QR rendering, PIN rotation/expiry, cert fingerprint in `fp`. |
 | S5 Web UI | Richer UI over the same API; QR pairing link. |
 | S6 CLI & store | `bdrop receive`, `bdrop discover`, journaled history. |

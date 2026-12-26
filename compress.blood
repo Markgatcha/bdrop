@@ -1,44 +1,286 @@
 namespace bdrop
 
-// Compression and image seam (S3): zstd, JPEG XL lossless recompression and
-// thumbnails.
+// Compression and image seam (S3): zstd and JPEG XL lossless recompression.
 //
-// The v0.1.0 skeleton ships the `"none"` path only: `Manifest.compression`
-// is `"none"` and `original_size == size`. S3 fills in:
-// - `"zstd"`: per-chunk zstd frames; `chunk_hashes` and `hash` keep covering
-//   the *uncompressed* bytes so resume and verification are unchanged.
-// - `"jxl"`: JPEGs are losslessly transcoded to JPEG XL for transport and
-//   decoded back to the exact original JPEG bytes on receive; `hash` always
-//   covers the original bytes, so a round trip is bit-exact by construction.
+// - `"zstd"`: per-chunk zstd frames (`std.compress.zstd`). `chunk_hashes` and
+//   `hash` keep covering the *uncompressed* bytes, so resume and verification
+//   are unchanged; `decompress_chunk` checks the decoded length.
+// - `"jxl"`: whole-file lossless JPEG recompression through libjxl's
+//   `cjxl.exe` / `djxl.exe`. The reconstructed JPEG is byte-identical to the
+//   original; `hash` always covers the original JPEG bytes, so a round trip
+//   is bit-exact by construction. Only JPEGs (magic `FF D8 FF`) are
+//   attempted, the JXL is used only when it is smaller than the JPEG, and
+//   any tool failure falls back to the original bytes.
+//
+// Tools are resolved from `BDROP_CJXL` / `BDROP_DJXL`, then `PATH`
+// (`where.exe` / `which`), then the WinGet libjxl package, then `bin/`
+// beside the `bdrop` executable.
 
 /// Whether this build can transfer files with `mode`.
 pub fn compression_supported(mode: str) -> bool {
-    mode == COMP_NONE
+    mode == COMP_NONE || mode == COMP_ZSTD || mode == COMP_JXL
 }
 
-/// Compresses one chunk with `mode`, or `None` when unsupported.
-pub fn compress_chunk(mode: str, bytes: [u8]) -> Option<Vec<u8>> {
+/// Compresses `bytes` with `mode`, or `None` when the mode is unsupported or
+/// the input cannot be compressed with it.
+///
+/// - `"none"`: a copy of `bytes`.
+/// - `"zstd"`: one zstd frame (always succeeds).
+/// - `"jxl"`: whole-file lossless JPEG -> JXL transcode; `None` when `bytes`
+///   is not a JPEG, the tools are missing, the transcode fails, or the JXL
+///   is not smaller than the JPEG.
+pub fn compress_chunk(mode: str, bytes: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if mode == COMP_NONE {
         return .Some(std.slice.to_vec(bytes))
+    }
+    if mode == COMP_ZSTD {
+        return .Some(std.compress.zstd.compress(bytes))
+    }
+    if mode == COMP_JXL {
+        return jxl_encode(bytes)
     }
     .None
 }
 
-/// Decompresses one chunk produced by `compress_chunk`, or `None` when the
-/// mode is unsupported or the decoded length does not match `original_len`.
-pub fn decompress_chunk(mode: str, bytes: [u8], original_len: u64) -> Option<Vec<u8>> {
+/// Decompresses `bytes` produced by `compress_chunk(mode, ...)`, or `None`
+/// when the mode is unsupported, decoding fails, or the decoded length does
+/// not match `original_len`.
+pub fn decompress_chunk(mode: str, bytes: [u8], original_len: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if mode == COMP_NONE {
         if bytes.len != original_len {
             return .None
         }
         return .Some(std.slice.to_vec(bytes))
     }
+    if mode == COMP_ZSTD {
+        return zstd_decompress(bytes, original_len)
+    }
+    if mode == COMP_JXL {
+        return jxl_decode(bytes, original_len)
+    }
     .None
 }
 
-/// JPEG XL lossless recompression hook (S3): whether `bytes` is a JPEG that
-/// can be transcoded to JXL and back to identical bytes. Always `false` in
-/// the skeleton.
-pub fn jxl_recompressible(_bytes: [u8]) -> bool {
-    false
+/// zstd frame for one chunk.
+pub fn zstd_compress(bytes: [u8]) -> Vec<u8> {
+    std.compress.zstd.compress(bytes)
+}
+
+/// Decodes one zstd frame; `None` on a corrupt frame or a length mismatch.
+pub fn zstd_decompress(bytes: [u8], original_len: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = try {
+        std.compress.zstd.decompress(bytes, original_len)?
+    } catch {
+        _ => return .None,
+    }
+    if out.len() != original_len {
+        return .None
+    }
+    .Some(out)
+}
+
+/// Whether `bytes` is a JPEG that can be losslessly transcoded to JPEG XL:
+/// the JPEG SOI marker `FF D8` followed by a marker prefix `FF`.
+pub fn jxl_recompressible(bytes: [u8]) -> bool {
+    bytes.len >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF
+}
+
+/// Whether both `cjxl` and `djxl` can be found on this machine.
+pub fn jxl_available() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    find_tool("cjxl") is .Some && find_tool("djxl") is .Some
+}
+
+/// Lossless JPEG -> JXL transcode. Returns the JXL bytes only when `bytes`
+/// is a JPEG, `cjxl` succeeds, and the JXL is strictly smaller.
+pub fn jxl_encode(bytes: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !jxl_recompressible(bytes) {
+        return .None
+    }
+    let cjxl: str = find_tool("cjxl") ?? ""
+    if cjxl.is_empty() {
+        return .None
+    }
+    let dir: str = temp_dir()
+    let tag: str = hash_bytes(bytes)[0..16].clone()
+    let pid: u64 = std.sys.Process.pid().to_u64()
+    let in_path: str = std.path.join(dir, "bdrop-jxl-${pid}-${tag}.jpg")
+    let out_path: str = std.path.join(dir, "bdrop-jxl-${pid}-${tag}.jxl")
+    std.sys.Fs.write(in_path, std.slice.to_vec(bytes)) catch { std.sys.IoError { .. } => return .None }
+    let ok: bool = run_tool(cjxl, ["--lossless_jpeg=1", in_path.clone(), out_path.clone()])
+    let jxl: Vec<u8> = if ok && file_exists(out_path) {
+        std.sys.Fs.read(out_path) catch { std.sys.IoError { .. } => [] }
+    } else {
+        []
+    }
+    std.sys.Fs.remove(in_path) catch { std.sys.IoError { .. } => () }
+    std.sys.Fs.remove(out_path) catch { std.sys.IoError { .. } => () }
+    if !ok || jxl.len() == 0 || jxl.len() >= bytes.len {
+        return .None
+    }
+    .Some(jxl)
+}
+
+/// Lossless JXL -> JPEG decode. Returns the reconstructed JPEG bytes only
+/// when `djxl` succeeds and the result is exactly `original_len` bytes.
+pub fn jxl_decode(bytes: [u8], original_len: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if bytes.len < 2 {
+        return .None
+    }
+    let djxl: str = find_tool("djxl") ?? ""
+    if djxl.is_empty() {
+        return .None
+    }
+    let dir: str = temp_dir()
+    let tag: str = hash_bytes(bytes)[0..16].clone()
+    let pid: u64 = std.sys.Process.pid().to_u64()
+    let in_path: str = std.path.join(dir, "bdrop-jxl-${pid}-${tag}.jxl")
+    let out_path: str = std.path.join(dir, "bdrop-jxl-${pid}-${tag}.out.jpg")
+    std.sys.Fs.write(in_path, std.slice.to_vec(bytes)) catch { std.sys.IoError { .. } => return .None }
+    let ok: bool = run_tool(djxl, [in_path.clone(), out_path.clone()])
+    let jpg: Vec<u8> = if ok && file_exists(out_path) {
+        std.sys.Fs.read(out_path) catch { std.sys.IoError { .. } => [] }
+    } else {
+        []
+    }
+    std.sys.Fs.remove(in_path) catch { std.sys.IoError { .. } => () }
+    std.sys.Fs.remove(out_path) catch { std.sys.IoError { .. } => () }
+    if !ok || jpg.len() != original_len {
+        return .None
+    }
+    .Some(jpg)
+}
+
+fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+fn temp_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("TEMP") is .Some(v) {
+        return v
+    }
+    if std.sys.Env.var_non_empty("TMP") is .Some(v) {
+        return v
+    }
+    if std.sys.Env.var_non_empty("TMPDIR") is .Some(v) {
+        return v
+    }
+    "."
+}
+
+fn parent_dir(path: str) -> str {
+    let cut: u64 = 0
+    let found: bool = false
+    let i: u64 = 0
+    while i < path.len() {
+        let b: u8 = path.byte(i)
+        if b == '/' || b == '\\' {
+            cut = i
+            found = true
+        }
+        i += 1
+    }
+    if !found {
+        return "."
+    }
+    if cut == 0 {
+        return path[0..1].clone()
+    }
+    path[0..cut].clone()
+}
+
+fn first_line(text: str) -> str {
+    let i: u64 = 0
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == '\n' || b == '\r' {
+            return text[0..i].clone()
+        }
+        i += 1
+    }
+    text.clone()
+}
+
+fn run_tool(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    try {
+        let out: std.sys.Output = std.sys.Process.run(cmd)?
+        out.status is std.sys.Exit.Code { code: 0 }
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
+fn env_tool_override(name: str) -> Option<str> needs { std.sys.Env } {
+    if name == "cjxl" {
+        if std.sys.Env.var_non_empty("BDROP_CJXL") is .Some(v) {
+            return .Some(v)
+        }
+    }
+    if name == "djxl" {
+        if std.sys.Env.var_non_empty("BDROP_DJXL") is .Some(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+fn where_tool(name: str) -> Option<str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("where.exe")
+    std.sys.arg(mut cmd, "${name}.exe")
+    let out: std.sys.Output = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.sys.Nonzero { .. } => return .None,
+    }
+    let line: str = first_line(out.stdout.trim())
+    if line.is_empty() {
+        return .None
+    }
+    .Some(line)
+}
+
+fn winget_tool(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("LOCALAPPDATA") is .Some(local) {
+        let p: str = std.path.join(local, "Microsoft\\WinGet\\Packages\\libjxl.libjxl_Microsoft.Winget.Source_8wekyb3d8bbwe\\x64-windows-static\\bin\\${name}.exe")
+        if file_exists(p) {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+fn beside_exe_tool(name: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let exe: str = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" }
+    if exe.is_empty() {
+        return .None
+    }
+    let dir: str = parent_dir(exe)
+    let a: str = std.path.join(dir, "${name}.exe")
+    if file_exists(a) {
+        return .Some(a)
+    }
+    let b: str = std.path.join(std.path.join(dir, "bin"), "${name}.exe")
+    if file_exists(b) {
+        return .Some(b)
+    }
+    .None
+}
+
+fn find_tool(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if env_tool_override(name) is .Some(v) {
+        return .Some(v)
+    }
+    if where_tool(name) is .Some(v) {
+        return .Some(v)
+    }
+    if winget_tool(name) is .Some(v) {
+        return .Some(v)
+    }
+    if beside_exe_tool(name) is .Some(v) {
+        return .Some(v)
+    }
+    .None
 }

@@ -129,7 +129,7 @@ bdrop/
   transport.blood      HTTP app layer, JSON API, events, static web files (S1 seam)
   transfer.blood       sender/receiver state machines, resume, finalize (S2 seam)
   chunk.blood          chunking, BLAKE3 Merkle tree, verify, streaming file hash
-  compress.blood       zstd / JPEG XL lossless recompression hooks (S3 seam)
+  compress.blood       zstd chunks + JPEG XL lossless JPEG recompression (S3)
   discovery.blood      mDNS/DNS-SD service type, QR payload, host:port parser (S4 seam)
   pairing.blood        pairing PIN/token generation, persistence, constant-time check (S4 seam)
   store.blood          transfer table + resume state snapshot (S6 seam)
@@ -170,7 +170,7 @@ real-filesystem `write_at` + finalize round trip.
 |---|---|
 | **S1 Transport & server** | TLS 1.3 with self-signed cert + fingerprint, HTTP/2, SSE/WebSocket `/api/events`, `Range` downloads. |
 | **S2 Transfer engine** | Parallel chunk streams, pipelining, backpressure, 1 GB loopback ≥ 100 MB/s. |
-| **S3 Compression & images** | zstd per-chunk frames; JPEG XL lossless recompression (bit-exact round trip); thumbnails. |
+| **S3 Compression & images** | zstd per-chunk frames; JPEG XL lossless recompression (bit-exact round trip); thumbnails. zstd + JXL implemented in `compress.blood` (via `cjxl`/`djxl`); manifest validation + receive wiring pending. |
 | **S4 Discovery & pairing** | mDNS/DNS-SD `_bdrop._tcp.local`, QR rendering, PIN rotation/expiry. |
 | **S5 Web UI** | Polished responsive UI, QR pairing, history. |
 | **S6 CLI & daemon** | `bdrop receive`, `bdrop discover`, journaled store. |

@@ -180,14 +180,24 @@ test "chunk header and accept decision round trip" {
     assert !r.accept
 }
 
-test "compress seam passes none through and refuses unknown modes" {
-    assert compression_supported("none")
-    assert !compression_supported("zstd")
-    let out = compress_chunk("none", b"abc") ?? []
-    assert out.len() == 3
-    let back = decompress_chunk("none", out[0..out.len()], 3) ?? []
-    assert back.len() == 3 && back[0] == 'a'
-    assert decompress_chunk("none", out[0..out.len()], 4) is .None
-    assert compress_chunk("zstd", b"abc") is .None
-    assert !jxl_recompressible(b"\xff\xd8\xff\xe0")
+test "compress seam passes none through, supports zstd and jxl, and refuses unknown modes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        assert compression_supported("none")
+        assert compression_supported("zstd")
+        assert compression_supported("jxl")
+        assert !compression_supported("brotli")
+        let out = compress_chunk("none", b"abc") ?? []
+        assert out.len() == 3
+        let back = decompress_chunk("none", out[0..out.len()], 3) ?? []
+        assert back.len() == 3 && back[0] == 'a'
+        assert decompress_chunk("none", out[0..out.len()], 4) is .None
+        let frame = compress_chunk("zstd", b"abc") ?? []
+        assert frame.len() > 0
+        let zback = decompress_chunk("zstd", frame[0..frame.len()], 3) ?? []
+        assert zback.len() == 3 && zback[0] == 'a'
+        assert decompress_chunk("zstd", frame[0..frame.len()], 4) is .None
+        assert compress_chunk("brotli", b"abc") is .None
+        assert jxl_recompressible(b"\xff\xd8\xff\xe0")
+        assert !jxl_recompressible(b"\x89PNG")
+    }
 }

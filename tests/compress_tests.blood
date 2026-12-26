@@ -1,0 +1,110 @@
+namespace bdrop
+
+// Fixtures: real JPEGs generated with Pillow (gradient images) and embedded
+// as hex so the tests are self-contained:
+// - jpeg_fixture: 64x64 baseline JPEG, 1049 bytes (cjxl shrinks it to ~952 B)
+// - tiny_fixture: 16x16 JPEG, 676 bytes (JXL expands to ~747 B -> skipped)
+// - cmyk_fixture: 32x32 CMYK JPEG, 714 bytes (cjxl refuses -> skipped)
+
+fn jpeg_fixture() -> Vec<u8> {
+    hex_decode("ffd8ffe000104a46494600010100000100010000ffdb0043000503040404030504040405050506070c08070707070f0b0b090c110f1212110f111113161c1713141a1511111821181a1d1d1f1f1f13172224221e241c1e1f1effdb0043010505050706070e08080e1e1411141e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1effc00011080040004003012200021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00f91eded3a715a36f69d38abf6f69d38ad1b7b4e9c571bac56071bb142ded3dab46ded3daafdbda7b568dbda74e2b2758fb2c0e376285bda7b568dbda74e2af5bda74e2b4aded3a7159bac7d8e071bb142ded3a715a36f69d38abd6f69d38ad1b7b4e9c564eb1f6581c6ec794dbd9fb5685bd9fb5685bda74e2b46ded3a71583ac7f1e6071bb19f6f67d38ad1b7b3f6abf6f69ed5a56f69ed593ac7d96071bb6a67dbd9fb568dbd9fb55fb7b4e9c5695bda74e2b2758fb2c0e34cfb7b3f6ad1b7b3e9c55fb7b4e9c568dbda74e2b3758fb2c0e376d4f28b7b4f6ad1b7b4f6ad0b7b3f6ad0b7b3e9c573bac7f1e6071bb142ded3dab46ded3a7157edecfdab46decfdab2758fb2c0e376285bda74e2b46ded3a7157edecfdab46decfa7159bac7d8e071a50b7b4f6ad1b7b4e9c55fb7b3e9c568dbd9f4e2b2758fb2c0e3763ca2ded3dab46ded3daafdbda74e2b46ded3a71583ac7f1ee071bb142ded3dab46ded3a7157eded3dab46ded3dab2758fb1c0e376285bda74e2b46ded3a7157aded3dab4aded3a71593ac7d96071a50b7b4f6ad1b7b4e9c55fb7b4e9c5685bda74e2b3758fb2c0e376d4fffd9") ?? []
+}
+
+fn tiny_fixture() -> Vec<u8> {
+    hex_decode("ffd8ffe000104a46494600010100000100010000ffdb0043000503040404030504040405050506070c08070707070f0b0b090c110f1212110f111113161c1713141a1511111821181a1d1d1f1f1f13172224221e241c1e1f1effdb0043010505050706070e08080e1e1411141e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1effc00011080010001003012200021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00f0cf0ef83feefeebf4af47f0ef83feefeebf4aeffc3be0ff00bbfbafd2bd1fc3be0ffbbfbafd2be2eae75e674701f1b7c3ef1fffd9") ?? []
+}
+
+fn cmyk_fixture() -> Vec<u8> {
+    hex_decode("ffd8ffee000e41646f626500640000000000ffdb0043000302020302020303030304030304050805050404050a070706080c0a0c0c0b0a0b0b0d0e12100d0e110e0b0b1016101113141515150c0f171816141812141514ffc000140800200020044311004d11005911004b1100ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffda000e0443004d0059004b00003f00fcf5f869d62fc2bf3d7fe15a7fd32fd2bf33f4dd37a715faa75f587c34ff00963f851ff0ad3fe997e95d5e99a674e28afabfe1a7fcb1fc28ff008569ff004cbf4aeb34cd3318e28afac3e1a7fcb2fc28ff008569ff004cbf4aeb34dd37a71457f3e1f0d3ac5f857d61ff000ad3fe98fe95e4fa6699d38a2beb0f869ff2c7f0a3fe15a7fd31fd2bacd334cc638a2beaff00869ff2c7f0a3fe15a7fd31fd2bacd374de9c515f587c34ff00965f851ff0ad3fe98fe95d5e99a6671c515fcf87c34eb17e15f57ffc2b4ffa63fa5794699a6631c515f587c34ff963f851ff000ad3fe98fe95d669ba6f4e28afabfe1a7fcb1fc28ff8569ff4c7f4aeaf4cd3338e28afac3e1a7fcb2fc28ff8569ff4c7f4aeb74cd33a71457f3e1f0d3ac5f857d61ff0ad3fe991fcabc9f4dd37a71457d61f0d3fe58fe147fc2b4ffa647f2aeaf4cd3338e28afabfe1a7fcb1fc28ff008569ff004c8fe55d6e99a674e28afac3e1a7fcb2fc28ff008569ff004c8fe55d569ba6f4e28affd9") ?? []
+}
+
+test "compression_supported covers none, zstd and jxl" {
+    assert compression_supported("none")
+    assert compression_supported("zstd")
+    assert compression_supported("jxl")
+    assert !compression_supported("")
+    assert !compression_supported("gzip")
+    assert !compression_supported("NONE")
+}
+
+test "zstd round trip is exact on a 100 KB chunk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+    let data: Vec<u8> = []
+    let i: u64 = 0
+    while i < 100_000 {
+        data.push((i % 251).to_u8())
+        i += 1
+    }
+    let frame = compress_chunk("zstd", data[0..data.len()]) ?? []
+    assert frame.len() > 0
+    assert frame.len() < data.len()
+    let back = decompress_chunk("zstd", frame[0..frame.len()], data.len()) ?? []
+    assert back.len() == data.len()
+    assert std.slice.eq(back[0..back.len()], data[0..data.len()])
+    }
+}
+
+test "zstd decompress refuses wrong lengths and corrupt frames" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+    let frame = compress_chunk("zstd", b"hello hello hello") ?? []
+    assert frame.len() > 0
+    let ok = decompress_chunk("zstd", frame[0..frame.len()], 17) ?? []
+    assert ok.len() == 17
+    assert decompress_chunk("zstd", frame[0..frame.len()], 16) is .None
+    assert decompress_chunk("zstd", frame[0..frame.len()], 18) is .None
+    let corrupt: Vec<u8> = []
+    for i in 0..frame.len() {
+        corrupt.push(frame[i])
+    }
+    corrupt[0] = 0x00
+    assert decompress_chunk("zstd", corrupt[0..corrupt.len()], 17) is .None
+    assert decompress_chunk("zstd", b"", 0) is .None
+    }
+}
+
+test "jxl_recompressible checks the JPEG magic" {
+    assert jxl_recompressible(b"\xff\xd8\xff\xe0")
+    assert jxl_recompressible(b"\xff\xd8\xff\xdb")
+    assert !jxl_recompressible(b"\x89PNG\r\n\x1a\n")
+    assert !jxl_recompressible(b"")
+    assert !jxl_recompressible(b"\xff\xd8")
+    assert !jxl_recompressible(b"\xff\xd8\x00\xff")
+}
+
+test "jxl lossless round trip is bit-exact on a real JPEG" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if !jxl_available() {
+            return
+        }
+        let jpeg = jpeg_fixture()
+        assert jxl_recompressible(jpeg[0..jpeg.len()])
+        let jxl = compress_chunk("jxl", jpeg[0..jpeg.len()]) ?? []
+        assert jxl.len() > 0
+        assert jxl.len() < jpeg.len()
+        let back = decompress_chunk("jxl", jxl[0..jxl.len()], jpeg.len()) ?? []
+        assert back.len() == jpeg.len()
+        assert hash_bytes(back[0..back.len()]) == hash_bytes(jpeg[0..jpeg.len()])
+        assert std.slice.eq(back[0..back.len()], jpeg[0..jpeg.len()])
+        assert decompress_chunk("jxl", jxl[0..jxl.len()], jpeg.len() + 1) is .None
+        assert decompress_chunk("jxl", jxl[0..jxl.len()], jpeg.len() - 1) is .None
+    }
+}
+
+test "jxl guards skip tiny, CMYK, truncated and non-JPEG inputs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if !jxl_available() {
+            return
+        }
+        let tiny = tiny_fixture()
+        assert jxl_recompressible(tiny[0..tiny.len()])
+        assert compress_chunk("jxl", tiny[0..tiny.len()]) is .None
+        let cmyk = cmyk_fixture()
+        assert jxl_recompressible(cmyk[0..cmyk.len()])
+        assert compress_chunk("jxl", cmyk[0..cmyk.len()]) is .None
+        let jpeg = jpeg_fixture()
+        let trunc = jpeg[0..jpeg.len() - 120]
+        assert compress_chunk("jxl", trunc) is .None
+        assert compress_chunk("jxl", b"\x89PNG\r\n\x1a\n") is .None
+        assert decompress_chunk("jxl", b"not a jxl file", 10) is .None
+    }
+}
