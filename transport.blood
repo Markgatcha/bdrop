@@ -17,6 +17,14 @@ pub struct ServerConfig {
     pub device: str,
     pub auto_accept: bool,
     pub pairing: Pairing,
+    /// Serve TLS 1.3 (default). `--no-tls` turns it off for local debugging.
+    pub tls: bool = true,
+    /// BLAKE3 fingerprint (hex) of the daemon's leaf certificate; filled in by
+    /// `serve_http` before the app layer starts.
+    pub fingerprint: str = "",
+    /// Primary LAN IPv4 address (dotted quad) used for the pairing URL; filled
+    /// in by `serve_http`.
+    pub lan_ip: str = "",
 }
 
 /// In-memory daemon state guarded by one mutex.
@@ -63,6 +71,98 @@ pub fn parse_ipv4(s: str) -> Option<u32> {
         v = (v << 8) | n.to_u32()
     }
     .Some(v)
+}
+
+/// Pairing URL for the web UI / QR code: `https://<lan-ip>:<port>/?t=<token>`
+/// (`http://` when TLS is off; `127.0.0.1` when no LAN address is known).
+pub fn pairing_url(cfg: ServerConfig) -> str {
+    let host: str = if !cfg.lan_ip.is_empty() { cfg.lan_ip.clone() } else { "127.0.0.1" }
+    let scheme: str = if cfg.tls { "https" } else { "http" }
+    "${scheme}://${host}:${cfg.port}/?t=${cfg.pairing.token}"
+}
+
+/// Outcome of parsing an HTTP `Range` request header against a file size.
+pub enum RangeResult {
+    /// No usable `Range` header: answer with the whole file (200).
+    Whole,
+    /// Inclusive byte range `[start, end]` (206 Partial Content).
+    Partial { start: u64, end: u64 },
+    /// Syntactically valid but outside the file (416 Range Not Satisfiable).
+    Unsatisfiable,
+}
+
+/// Parses `bytes=start-end`, `bytes=start-` or `bytes=-suffix` for a file of
+/// `size` bytes. Malformed or multi-range headers are ignored (`Whole`).
+pub fn parse_range(header: str, size: u64) -> RangeResult {
+    let h: str = std.text.trim(header)
+    if h.len() < 6 {
+        return .Whole
+    }
+    if !h[0..6].eq_ignore_ascii_case("bytes=") {
+        return .Whole
+    }
+    let spec: str = std.text.trim(h[6..h.len()])
+    if spec.is_empty() || spec.contains(",") {
+        return .Whole
+    }
+    let dash: u64 = spec.len()
+    let i: u64 = 0
+    while i < spec.len() {
+        if spec.byte(i) == '-' {
+            dash = i
+            break
+        }
+        i += 1
+    }
+    if dash >= spec.len() {
+        return .Whole
+    }
+    let left: str = std.text.trim(spec[0..dash])
+    let right: str = std.text.trim(spec[dash + 1..spec.len()])
+    if left.is_empty() && right.is_empty() {
+        return .Whole
+    }
+    if size == 0 {
+        return .Unsatisfiable
+    }
+    if left.is_empty() {
+        let suf_opt: Option<u64> = try { .Some(std.num.parse_u64(right)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        if suf_opt is .None {
+            return .Whole
+        }
+        let suffix: u64 = suf_opt ?? return .Whole
+        if suffix == 0 {
+            return .Unsatisfiable
+        }
+        let start: u64 = if suffix >= size { 0 } else { size - suffix }
+        return .Partial { start, end: size - 1 }
+    }
+    let start_opt: Option<u64> = try { .Some(std.num.parse_u64(left)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+    if start_opt is .None {
+        return .Whole
+    }
+    let start: u64 = start_opt ?? return .Whole
+    if start >= size {
+        return .Unsatisfiable
+    }
+    if right.is_empty() {
+        return .Partial { start, end: size - 1 }
+    }
+    let end_opt: Option<u64> = try { .Some(std.num.parse_u64(right)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+    if end_opt is .None {
+        return .Whole
+    }
+    let end: u64 = end_opt ?? return .Whole
+    if end < start {
+        return .Unsatisfiable
+    }
+    let clamped: u64 = if end >= size { size - 1 } else { end }
+    .Partial { start, end: clamped }
+}
+
+/// Formats one `Event` as a Server-Sent Events frame (`id`, `event`, `data`).
+pub fn sse_frame(ev: Event) -> str {
+    "id: ${ev.seq}\nevent: ${ev.kind}\ndata: ${std.json.encode(ev)}\n\n"
 }
 
 fn percent_decode(s: str) -> str {
@@ -256,8 +356,9 @@ fn handle_info(st: ServerState) -> http.Response {
         chunk_size: CHUNK_SIZE,
         pairing_required: true,
         pin_length: PIN_LEN,
-        tls: false,
-        fingerprint: "",
+        tls: st.cfg.tls,
+        fingerprint: st.cfg.fingerprint.clone(),
+        pairing_url: pairing_url(st.cfg),
         receive_dir: st.cfg.receive_dir.clone(),
         auto_accept: st.cfg.auto_accept,
         started_ms: st.started_ms,
@@ -403,7 +504,7 @@ fn handle_upload(mut st: ServerState, id: str, query: str, header_chunk: Option<
     http.Response.json(200, chunk_ack(t, index, body.len, false, false))
 }
 
-fn handle_download(st: ServerState, id: str, token_opt: Option<str>) -> http.Response needs { std.sys.Fs } {
+fn handle_download(st: ServerState, id: str, token_opt: Option<str>, range_opt: Option<str>) -> http.Response needs { std.sys.Fs } {
     if !is_valid_transfer_id(id) {
         return error_response(404, ERR_NOT_FOUND, "transfer '${id}' not found")
     }
@@ -428,9 +529,28 @@ fn handle_download(st: ServerState, id: str, token_opt: Option<str>) -> http.Res
         return error_response(404, ERR_NOT_FOUND, "stored file is missing")
     }
     let data = std.sys.Fs.read(t.path) catch { std.sys.IoError { .. } => return error_response(500, ERR_INTERNAL, "cannot read stored file") }
+    let total: u64 = data.len()
+    if range_opt is .Some(hdr) {
+        match parse_range(hdr, total) {
+            .Partial { start, end } => {
+                let slice: Vec<u8> = std.slice.to_vec(data[start..end + 1])
+                let pr = http.Response.bytes(206, slice)
+                let pr = pr.with_added_header("Content-Disposition", "attachment; filename=\"${t.manifest.name}\"")
+                let pr = pr.with_added_header("X-Bdrop-Hash", t.manifest.hash.clone())
+                let pr = pr.with_added_header("Accept-Ranges", "bytes")
+                return pr.with_added_header("Content-Range", "bytes ${start}-${end}/${total}")
+            },
+            .Unsatisfiable => {
+                let ur = http.Response.text(416, "range not satisfiable\n")
+                return ur.with_added_header("Content-Range", "bytes */${total}")
+            },
+            .Whole => (),
+        }
+    }
     let r = http.Response.bytes(200, data)
     let r = r.with_added_header("Content-Disposition", "attachment; filename=\"${t.manifest.name}\"")
-    r.with_added_header("X-Bdrop-Hash", t.manifest.hash.clone())
+    let r = r.with_added_header("X-Bdrop-Hash", t.manifest.hash.clone())
+    r.with_added_header("Accept-Ranges", "bytes")
 }
 
 fn handle_events(st: ServerState, since: u64, limit: u64) -> http.Response {
@@ -451,6 +571,23 @@ fn handle_events(st: ServerState, since: u64, limit: u64) -> http.Response {
     let latest: u64 = if st.next_seq > 0 { st.next_seq - 1 } else { 0 }
     let resp = EventsResponse { protocol: PROTOCOL_VERSION, events: out, next, latest }
     http.Response.json(200, resp)
+}
+
+/// `text/event-stream` body carrying the events with `seq > since` (at most
+/// `limit`), prefixed with a `retry:` hint so `EventSource` reconnects.
+fn sse_body(st: ServerState, since: u64, limit: u64) -> str {
+    let out: str = "retry: 1000\n\n"
+    let i: u64 = 0
+    let sent: u64 = 0
+    while i < st.events.len() && sent < limit {
+        let ev: Event = st.events[i].clone()
+        if ev.seq > since {
+            std.text.push(mut out, sse_frame(ev))
+            sent += 1
+        }
+        i += 1
+    }
+    out
 }
 
 fn handle_transfers(st: ServerState) -> http.Response {
@@ -609,6 +746,9 @@ pub layer BdropApp(move cfg: ServerConfig, move loaded: Vec<Transfer>, started_m
         let query: str = std.bytes.to_str(req.query()) ?? ""
         let param0: str = req.param(0) ?? ""
         let header_chunk: Option<str> = req.header("x-bdrop-chunk")
+        let header_range: Option<str> = req.header("range")
+        let header_accept: Option<str> = req.header("accept")
+        let header_last_id: Option<str> = req.header("last-event-id")
         let body: Vec<u8> = std.slice.to_vec(req.body_bytes())
         if rid == 0 {
             return std.sync.Shared.with_mutex(state, { mut st => serve_web_file(st.cfg.web_dir, "index.html", "text/html; charset=utf-8") })
@@ -640,19 +780,36 @@ pub layer BdropApp(move cfg: ServerConfig, move loaded: Vec<Transfer>, started_m
         }
         if rid == 6 {
             let dtok = download_token(query, bearer)
-            return std.sync.Shared.with_mutex(state, { mut st => handle_download(st, param0, dtok) })
+            return std.sync.Shared.with_mutex(state, { mut st => handle_download(st, param0, dtok, header_range) })
         }
         if rid == 7 {
             return std.sync.Shared.with_mutex(state, { mut st => {
                 if !pairing_ok(st.cfg, bearer) {
                     return error_response(401, ERR_UNAUTHORIZED, "pairing token required (Authorization: Bearer <PIN or QR token>)")
                 }
-                let since_opt: Option<u64> = try { .Some(std.num.parse_u64(query_param(query, "since") ?? "0")?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                let since_raw: str = query_param(query, "since") ?? header_last_id ?? "0"
+                let since_opt: Option<u64> = try { .Some(std.num.parse_u64(since_raw)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
                 let since: u64 = since_opt ?? 0
                 let limit_opt: Option<u64> = try { .Some(std.num.parse_u64(query_param(query, "limit") ?? "200")?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
                 let limit: u64 = limit_opt ?? 200
                 if limit == 0 || limit > 1000 {
                     limit = 200
+                }
+                let stream_opt: Option<str> = query_param(query, "stream")
+                let wants_sse: bool = false
+                if stream_opt is .Some(v) {
+                    if v == "1" || v == "true" {
+                        wants_sse = true
+                    }
+                }
+                if header_accept is .Some(acc) {
+                    if acc.contains("text/event-stream") {
+                        wants_sse = true
+                    }
+                }
+                if wants_sse {
+                    let body_text: str = sse_body(st, since, limit)
+                    return http.Response { status: 200, content_type: "text/event-stream", headers: "Cache-Control: no-cache\r\nX-Accel-Buffering: no\r\n", body: .Text(body_text) }
                 }
                 handle_events(st, since, limit)
             } })
@@ -694,7 +851,7 @@ pub layer BdropApp(move cfg: ServerConfig, move loaded: Vec<Transfer>, started_m
 }
 
 /// Runs the bdrop HTTP server on `cfg.host:cfg.port` until the process stops.
-pub fn serve_http(move cfg: ServerConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+fn serve_plain(move cfg: ServerConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let port: u16 = cfg.port
     let host: str = cfg.host.clone()
     let addr: u32 = parse_ipv4(host) ?? http.LOOPBACK
@@ -710,4 +867,245 @@ pub fn serve_http(move cfg: ServerConfig) -> u8 needs { std.sys.Fs, std.sys.Stdi
         }
         0
     }
+}
+
+/// TLS material for the daemon: a local CA plus two leaves (the primary LAN IP
+/// or loopback, and `localhost`).
+pub struct TlsMaterial {
+    pub ca_pem: Vec<u8>,
+    pub ca_key: [u8; 32],
+    pub ip_host: str,
+    pub ip_chain_pem: Vec<u8>,
+    pub ip_key_pem: Vec<u8>,
+    pub localhost_chain_pem: Vec<u8>,
+    pub localhost_key_pem: Vec<u8>,
+    pub fingerprint: str,
+}
+
+fn tls_dir(state_dir: str) -> str {
+    std.path.join(state_dir, "tls")
+}
+
+fn random_key32() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => return .None }
+    if raw.len() < 32 {
+        return .None
+    }
+    let k: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        k[i] = raw[i]
+    }
+    .Some(k)
+}
+
+fn random_serial16() -> Option<[u8; 16]> needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return .None }
+    if raw.len() < 16 {
+        return .None
+    }
+    let s: [u8; 16] = [0u8; 16]
+    for i in 0..16 {
+        s[i] = raw[i]
+    }
+    s[0] = s[0] | 0x80u8
+    .Some(s)
+}
+
+fn cert_validity(now_ns: i64) -> tls.CertValidity {
+    tls.CertValidity {
+        not_before: std.time.Timestamp { ns: now_ns - 86_400i64 * 1_000_000_000i64 },
+        not_after: std.time.Timestamp { ns: now_ns + 3_650i64 * 86_400i64 * 1_000_000_000i64 },
+    }
+}
+
+fn key_hex(k: [u8; 32]) -> str {
+    let v: Vec<u8> = []
+    for i in 0..32 {
+        v.push(k[i])
+    }
+    hex_encode(v.view_of())
+}
+
+fn key_from_hex(s: str) -> Option<[u8; 32]> {
+    let raw = hex_decode(std.text.trim(s)) ?? return .None
+    if raw.len() < 32 {
+        return .None
+    }
+    let k: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        k[i] = raw[i]
+    }
+    .Some(k)
+}
+
+fn read_bytes_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let b = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    .Some(b)
+}
+
+fn read_text_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let t = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None }
+    .Some(t)
+}
+
+fn write_bytes_file(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.write(path, bytes)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn write_text_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let b: [u8] = text
+    write_bytes_file(path, std.slice.to_vec(b))
+}
+
+fn load_tls(state_dir: str, ip_host: str) -> Option<TlsMaterial> needs { std.sys.Fs } {
+    let dir = tls_dir(state_dir)
+    let stored_host: str = read_text_file(std.path.join(dir, "ip.host")) ?? return .None
+    if std.text.trim(stored_host) != ip_host {
+        return .None
+    }
+    let ca_pem: Vec<u8> = read_bytes_file(std.path.join(dir, "ca.pem")) ?? return .None
+    let ca_key_hex: str = read_text_file(std.path.join(dir, "ca.key")) ?? return .None
+    let ca_key: [u8; 32] = key_from_hex(ca_key_hex) ?? return .None
+    let ip_chain: Vec<u8> = read_bytes_file(std.path.join(dir, "ip.pem")) ?? return .None
+    let ip_key: Vec<u8> = read_bytes_file(std.path.join(dir, "ip.key")) ?? return .None
+    let lh_chain: Vec<u8> = read_bytes_file(std.path.join(dir, "localhost.pem")) ?? return .None
+    let lh_key: Vec<u8> = read_bytes_file(std.path.join(dir, "localhost.key")) ?? return .None
+    let fp_raw: str = read_text_file(std.path.join(dir, "fingerprint.txt")) ?? return .None
+    let fp: str = std.text.trim(fp_raw).clone()
+    if fp.is_empty() {
+        return .None
+    }
+    .Some(TlsMaterial { ca_pem, ca_key, ip_host: ip_host.clone(), ip_chain_pem: ip_chain, ip_key_pem: ip_key, localhost_chain_pem: lh_chain, localhost_key_pem: lh_key, fingerprint: fp })
+}
+
+fn generate_tls(state_dir: str, ip_host: str, now_ns: i64) -> Option<TlsMaterial> needs { std.sys.Fs, std.sys.Random } {
+    let dir = tls_dir(state_dir)
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return .None }
+    let ca_key: [u8; 32] = random_key32() ?? return .None
+    let ca_serial: [u8; 16] = random_serial16() ?? return .None
+    let validity = cert_validity(now_ns)
+    let ca_der = tls.cert_ca_p256(tls.CertAuthority { common_name: "bdrop local CA", key: ca_key, serial: ca_serial, validity }) catch { _ => return .None }
+    let ca_pem: Vec<u8> = tls.cert_pem(ca_der.view_of())
+    let ip_key: [u8; 32] = random_key32() ?? return .None
+    let ip_serial: [u8; 16] = random_serial16() ?? return .None
+    let ip_der = tls.cert_leaf_p256(ip_host.clone(), validity, ca_der.view_of(), ca_key, ip_key, ip_serial) catch { _ => return .None }
+    let ip_leaf_pem: Vec<u8> = tls.cert_pem(ip_der.view_of())
+    let ip_key_pem: Vec<u8> = tls.p256_pkcs8_pem(ip_key) catch { _ => return .None }
+    let lh_key: [u8; 32] = random_key32() ?? return .None
+    let lh_serial: [u8; 16] = random_serial16() ?? return .None
+    let lh_der = tls.cert_leaf_p256("localhost", validity, ca_der.view_of(), ca_key, lh_key, lh_serial) catch { _ => return .None }
+    let lh_leaf_pem: Vec<u8> = tls.cert_pem(lh_der.view_of())
+    let lh_key_pem: Vec<u8> = tls.p256_pkcs8_pem(lh_key) catch { _ => return .None }
+    let ip_chain = std.bytes.Bytes.new()
+    ip_chain.push_bytes(ip_leaf_pem.view_of())
+    ip_chain.push_bytes(ca_pem.view_of())
+    let lh_chain = std.bytes.Bytes.new()
+    lh_chain.push_bytes(lh_leaf_pem.view_of())
+    lh_chain.push_bytes(ca_pem.view_of())
+    let fp: str = hex_encode(std.hash.blake3(ip_der.view_of()))
+    let m = TlsMaterial {
+        ca_pem: ca_pem.clone(),
+        ca_key,
+        ip_host: ip_host.clone(),
+        ip_chain_pem: std.slice.to_vec(ip_chain.view_of()),
+        ip_key_pem: ip_key_pem.clone(),
+        localhost_chain_pem: std.slice.to_vec(lh_chain.view_of()),
+        localhost_key_pem: lh_key_pem.clone(),
+        fingerprint: fp.clone(),
+    }
+    let ok: bool = true
+    if !write_bytes_file(std.path.join(dir, "ca.pem"), ca_pem) { ok = false }
+    if !write_text_file(std.path.join(dir, "ca.key"), key_hex(ca_key)) { ok = false }
+    if !write_bytes_file(std.path.join(dir, "ip.pem"), m.ip_chain_pem.clone()) { ok = false }
+    if !write_bytes_file(std.path.join(dir, "ip.key"), ip_key_pem) { ok = false }
+    if !write_bytes_file(std.path.join(dir, "localhost.pem"), m.localhost_chain_pem.clone()) { ok = false }
+    if !write_bytes_file(std.path.join(dir, "localhost.key"), lh_key_pem) { ok = false }
+    if !write_text_file(std.path.join(dir, "ip.host"), ip_host.clone()) { ok = false }
+    if !write_text_file(std.path.join(dir, "fingerprint.txt"), fp) { ok = false }
+    if !ok {
+        return .None
+    }
+    .Some(m)
+}
+
+/// Loads the daemon's TLS material from `<state>/tls`, generating a fresh CA
+/// and leaves when it is missing or the primary address changed.
+pub fn load_or_create_tls(state_dir: str, ip_host: str, now_ns: i64) -> Option<TlsMaterial> needs { std.sys.Fs, std.sys.Random } {
+    let loaded = load_tls(state_dir, ip_host)
+    if loaded is .Some(m) {
+        return .Some(m)
+    }
+    generate_tls(state_dir, ip_host, now_ns)
+}
+
+fn serve_tls(move cfg: ServerConfig, material: TlsMaterial) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let port: u16 = cfg.port
+    let host: str = cfg.host.clone()
+    let addr: u32 = parse_ipv4(host) ?? http.LOOPBACK
+    let loaded: Vec<Transfer> = load_store(cfg.state_dir)
+    let started: u64 = now_ms()
+    provide { BdropApp(move cfg, move loaded, started) } {
+        let id_ip_opt: Option<tls.ServerIdentity> = try { .Some(tls.ServerIdentity.from_pem(material.ip_chain_pem.view_of(), material.ip_key_pem.view_of(), [])?) } catch { _ => .None }
+        let id_ip = match id_ip_opt {
+            .Some(v) => v,
+            .None => {
+                std.sys.Stdio.eprintln("bdrop: cannot load TLS identity")
+                return 1
+            },
+        }
+        let id_lh_opt: Option<tls.ServerIdentity> = try { .Some(tls.ServerIdentity.from_pem(material.localhost_chain_pem.view_of(), material.localhost_key_pem.view_of(), ["localhost"])?) } catch { _ => .None }
+        let id_lh = match id_lh_opt {
+            .Some(v) => v,
+            .None => {
+                id_ip.wipe()
+                std.sys.Stdio.eprintln("bdrop: cannot load TLS identity")
+                return 1
+            },
+        }
+        let tls_srv_opt: Option<tls.TlsServer> = try { .Some(tls.TlsServer.from_config(tls.ServerConfig { identities: [id_ip, id_lh], fallback: .Some(0), alpn: ["http/1.1"] })?) } catch { _ => .None }
+        let tls_srv = match tls_srv_opt {
+            .Some(v) => v,
+            .None => {
+                std.sys.Stdio.eprintln("bdrop: cannot start TLS")
+                return 1
+            },
+        }
+        let (bound, handle) = http.BoundServer.bind(http.ServerConfig { addr, port, config: http.Config { max_body: 64 * 1024 * 1024 } }) catch { e => { tls_srv.close(); std.sys.Stdio.eprintln("bdrop: cannot serve on ${host}:${port}: ${std.text.show(e)}"); return 1 } }
+        provide { http.Exchange.FromApp, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            bound.run_tls(move tls_srv) catch { _ => { handle.release(); std.sys.Stdio.eprintln("bdrop: TLS server stopped"); return 1 } }
+        }
+        handle.release()
+        0
+    }
+}
+
+/// Runs the bdrop server on `cfg.host:cfg.port` until the process stops: TLS 1.3
+/// by default, plain HTTP/1.1 when `cfg.tls` is false.
+pub fn serve_http(move cfg: ServerConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let lan: str = local_ipv4() ?? ""
+    cfg.lan_ip = lan.clone()
+    if cfg.tls {
+        let ip_host: str = if !lan.is_empty() { lan.clone() } else { "127.0.0.1" }
+        let now_ns: i64 = std.time.wall_ns()
+        let mat_opt = load_or_create_tls(cfg.state_dir, ip_host, now_ns)
+        if mat_opt is .None {
+            std.sys.Stdio.eprintln("bdrop: cannot create TLS material in ${cfg.state_dir}")
+            return 1
+        }
+        let mat: TlsMaterial = mat_opt ?? return 1
+        cfg.fingerprint = mat.fingerprint.clone()
+        std.sys.Stdio.eprintln("  TLS:           on (TLS 1.3, self-signed CA in ${tls_dir(cfg.state_dir)})")
+        std.sys.Stdio.eprintln("  fingerprint:   ${mat.fingerprint}")
+        std.sys.Stdio.eprintln("  local URL:     https://localhost:${cfg.port}")
+        if cfg.host == "0.0.0.0" {
+            std.sys.Stdio.eprintln("  LAN URL:       https://${ip_host}:${cfg.port}")
+        }
+        std.sys.Stdio.eprintln("  pairing URL:   ${pairing_url(cfg)}")
+        return serve_tls(cfg, mat)
+    }
+    std.sys.Stdio.eprintln("  TLS:           off (--no-tls)")
+    if cfg.host == "0.0.0.0" {
+        std.sys.Stdio.eprintln("  LAN URL:       http://${lan}:${cfg.port}")
+    }
+    serve_plain(cfg)
 }

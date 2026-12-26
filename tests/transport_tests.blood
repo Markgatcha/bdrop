@@ -1,0 +1,192 @@
+namespace bdrop
+
+fn tt_tls_cfg() -> ServerConfig {
+    ServerConfig {
+        port: 7717,
+        host: "0.0.0.0",
+        receive_dir: "/recv",
+        state_dir: "/state",
+        web_dir: "/web",
+        device: "test-device",
+        auto_accept: true,
+        pairing: Pairing { pin: "123456", token: "0123456789abcdef0123456789abcdef", created_ms: 1 },
+        tls: true,
+        fingerprint: "fp123",
+        lan_ip: "192.168.1.153",
+    }
+}
+
+fn tt_auth_only() -> str {
+    "Authorization: Bearer 0123456789abcdef0123456789abcdef\r\n"
+}
+
+fn tt_auth_json() -> str {
+    "Content-Type: application/json\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n"
+}
+
+fn tt_body_text(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone(),
+        _ => "",
+    }
+}
+
+fn tt_body_bytes(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone(),
+        .Bytes(v) => std.text.from_utf8_slice(v.view_of()) ?? "",
+        _ => "",
+    }
+}
+
+fn tt_empty_offer_response() -> OfferResponse {
+    OfferResponse { protocol: 0, id: "", status: "", dedup: false, received_chunks: [], missing_chunks: [], upload_url: "", download_url: "", download_token: "" }
+}
+
+fn range_is(r: RangeResult, start: u64, end: u64) -> bool {
+    match r {
+        .Partial { start: s, end: e } => s == start && e == end,
+        _ => false,
+    }
+}
+
+test "range: bytes=start-end, start-, -suffix" {
+    assert range_is(parse_range("bytes=0-9", 100), 0, 9)
+    assert range_is(parse_range("bytes=10-", 100), 10, 99)
+    assert range_is(parse_range("bytes=-10", 100), 90, 99)
+    assert range_is(parse_range("bytes=0-0", 100), 0, 0)
+    assert range_is(parse_range("bytes=90-500", 100), 90, 99)
+    assert range_is(parse_range("bytes=-500", 100), 0, 99)
+    assert range_is(parse_range("  bytes=5-6  ", 100), 5, 6)
+    assert range_is(parse_range("BYTES=1-2", 100), 1, 2)
+}
+
+test "range: unsatisfiable and ignored forms" {
+    assert parse_range("bytes=100-", 100) is .Unsatisfiable
+    assert parse_range("bytes=200-300", 100) is .Unsatisfiable
+    assert parse_range("bytes=5-2", 100) is .Unsatisfiable
+    assert parse_range("bytes=-0", 100) is .Unsatisfiable
+    assert parse_range("bytes=0-0", 0) is .Unsatisfiable
+    assert parse_range("", 100) is .Whole
+    assert parse_range("items=0-1", 100) is .Whole
+    assert parse_range("bytes=abc-def", 100) is .Whole
+    assert parse_range("bytes=0-1,3-4", 100) is .Whole
+    assert parse_range("bytes=-", 100) is .Whole
+}
+
+test "lan ip selection skips loopback and link-local" {
+    assert is_lan_ipv4([192u8, 168u8, 1u8, 153u8])
+    assert is_lan_ipv4([10u8, 0u8, 0u8, 5u8])
+    assert !is_lan_ipv4([127u8, 0u8, 0u8, 1u8])
+    assert !is_lan_ipv4([169u8, 254u8, 83u8, 107u8])
+    assert !is_lan_ipv4([0u8, 0u8, 0u8, 0u8])
+    let addrs: Vec<std.sys.Ipv4Addr> = [std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), std.sys.Ipv4Addr.from_octets([169u8, 254u8, 83u8, 107u8]), std.sys.Ipv4Addr.from_octets([192u8, 168u8, 1u8, 153u8]), std.sys.Ipv4Addr.from_octets([10u8, 0u8, 0u8, 5u8])]
+    let picked = pick_lan_ipv4(addrs)
+    let ok: bool = match picked {
+        .Some(oc) => ipv4_text(oc) == "192.168.1.153",
+        .None => false,
+    }
+    assert ok
+    let none_picked = pick_lan_ipv4([std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8])])
+    assert none_picked is .None
+}
+
+test "qr payload follows the scheme" {
+    assert qr_payload("192.168.1.153", 7717, "fp123", "tok456") == "http://192.168.1.153:7717/?t=tok456&fp=fp123"
+    assert qr_payload("192.168.1.153", 7717, "fp123", "tok456", true) == "https://192.168.1.153:7717/?t=tok456&fp=fp123"
+    assert qr_payload("h", 7717, "", "tok", true) == "https://h:7717/?t=tok"
+}
+
+test "pairing url follows tls and lan ip" {
+    let cfg = tt_tls_cfg()
+    assert pairing_url(cfg) == "https://192.168.1.153:7717/?t=0123456789abcdef0123456789abcdef"
+    cfg.tls = false
+    assert pairing_url(cfg) == "http://192.168.1.153:7717/?t=0123456789abcdef0123456789abcdef"
+    cfg.lan_ip = ""
+    assert pairing_url(cfg) == "http://127.0.0.1:7717/?t=0123456789abcdef0123456789abcdef"
+}
+
+test "sse frame carries id, event and json data" {
+    let ev = Event {
+        seq: 7,
+        kind: "transfer.progress".clone(),
+        id: "abc".clone(),
+        ts_ms: 1,
+        name: "a.bin".clone(),
+        size: 10,
+        hash: "h".clone(),
+        chunks: 1,
+        received_chunks: 0,
+        received_bytes: 0,
+        status: "receiving".clone(),
+        message: "".clone(),
+    }
+    let f = sse_frame(ev)
+    assert f.starts_with("id: 7\nevent: transfer.progress\ndata: {")
+    assert f.ends_with("}\n\n")
+    assert f.contains("\"seq\":7")
+}
+
+test "info reports tls, fingerprint and pairing url" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, BdropApp(move tt_tls_cfg(), [], 1) } {
+        let r = http.call(.Get, "/api/info")
+        assert r.status == 200
+        let t = tt_body_text(r)
+        assert t.contains("\"tls\":true")
+        assert t.contains("\"fingerprint\":\"fp123\"")
+        assert t.contains("\"pairing_url\":\"https://192.168.1.153:7717/?t=0123456789abcdef0123456789abcdef\"")
+    }
+}
+
+test "download honours Range and events stream as sse" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, BdropApp(move tt_tls_cfg(), [], 1) } {
+        std.sys.Fs.make_dir_all("/state/parts") catch { std.sys.IoError { .. } => () }
+        std.sys.Fs.make_dir_all("/recv") catch { std.sys.IoError { .. } => () }
+        let m = build_manifest("digits.txt", b"0123456789", "tester", 1)
+        let offer_json = std.json.encode(Offer { protocol: 1, manifest: m })
+        let r1 = http.call(.Post, "/api/offer", tt_auth_json(), offer_json)
+        assert r1.status == 201
+        let or: OfferResponse = std.json.decode<OfferResponse>(tt_body_text(r1)) ?? tt_empty_offer_response()
+        let r2 = http.call(.Post, "/api/upload/${or.id}?chunk=0", tt_auth_only(), "0123456789")
+        assert r2.status == 200
+
+        let full = http.call(.Get, "/api/download/${or.id}?token=${or.download_token}")
+        assert full.status == 200
+        assert tt_body_bytes(full) == "0123456789"
+        assert full.header("Accept-Ranges") is .Some("bytes")
+
+        let part = http.call(.Get, "/api/download/${or.id}?token=${or.download_token}", "Range: bytes=2-5\r\n")
+        assert part.status == 206
+        assert tt_body_bytes(part) == "2345"
+        assert part.header("Content-Range") is .Some("bytes 2-5/10")
+
+        let tail = http.call(.Get, "/api/download/${or.id}?token=${or.download_token}", "Range: bytes=-3\r\n")
+        assert tail.status == 206
+        assert tt_body_bytes(tail) == "789"
+
+        let bad = http.call(.Get, "/api/download/${or.id}?token=${or.download_token}", "Range: bytes=50-\r\n")
+        assert bad.status == 416
+        assert bad.header("Content-Range") is .Some("bytes */10")
+
+        let sse = http.call(.Get, "/api/events?since=0&stream=1", tt_auth_only())
+        assert sse.status == 200
+        assert sse.content_type == "text/event-stream"
+        let st = tt_body_text(sse)
+        assert st.starts_with("retry: 1000\n\n")
+        assert st.contains("id: 1\nevent: transfer.offered\n")
+        assert st.contains("event: transfer.completed")
+
+        let sse2 = http.call(.Get, "/api/events?since=0", "Authorization: Bearer 0123456789abcdef0123456789abcdef\r\nAccept: text/event-stream\r\n")
+        assert sse2.content_type == "text/event-stream"
+        assert tt_body_text(sse2).contains("event: transfer.offered")
+
+        let sse3 = http.call(.Get, "/api/events", "Authorization: Bearer 0123456789abcdef0123456789abcdef\r\nAccept: text/event-stream\r\nLast-Event-ID: 2\r\n")
+        let s3 = tt_body_text(sse3)
+        assert !s3.contains("id: 1\n")
+        assert s3.contains("id: 3\n")
+
+        let json_events = http.call(.Get, "/api/events?since=0", tt_auth_only())
+        assert json_events.content_type == "application/json"
+        assert tt_body_text(json_events).contains("\"events\":[")
+    }
+}

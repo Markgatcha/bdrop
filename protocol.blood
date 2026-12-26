@@ -211,6 +211,10 @@ pub struct InfoResponse {
     pub pin_length: u64,
     pub tls: bool,
     pub fingerprint: str,
+    /// Pairing URL for the web UI / QR code: `https://<lan-ip>:<port>/?t=<token>`
+    /// (`http://` when the daemon runs with `--no-tls`). Empty when no LAN
+    /// address is known.
+    pub pairing_url: str = "",
     pub receive_dir: str,
     pub auto_accept: bool,
     pub started_ms: u64,

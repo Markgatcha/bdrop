@@ -14,19 +14,37 @@ extend without breaking.
 
 ## 1. Transport
 
-| | v0.1.0 skeleton | v0.1.0 target (S1) |
-|---|---|---|
-| Scheme | `http://` (plain) | `https://` TLS 1.3, self-signed cert, fingerprint in QR/CLI |
-| HTTP | HTTP/1.1 | HTTP/2 (ALPN `h2`) |
-| Bind | `127.0.0.1:7717` by default (`--host 0.0.0.0` for LAN) | same, TLS on by default, no plaintext fallback |
-| Events | `GET /api/events?since=<seq>` poll | SSE or WebSocket stream of the same event objects |
+| | v0.1.0 (S1 landed) |
+|---|---|
+| Scheme | `https://` TLS 1.3 by default; `--no-tls` serves plain `http://` for local debugging |
+| Certificates | self-signed P-256 CA + leaves generated on first run into `<state_dir>/tls/` |
+| HTTP | HTTP/1.1 (ALPN `http/1.1`) |
+| Bind | `0.0.0.0:7717` by default (`--host 127.0.0.1` for loopback only) |
+| Events | `GET /api/events` JSON poll, or SSE (`Accept: text/event-stream` / `?stream=1`) |
+| Downloads | `GET /api/download/{id}` supports `Range: bytes=...` (206 / 416) |
 
-The skeleton deliberately runs plain HTTP on loopback so the CLI and the web
-UI can be exercised before TLS lands; `GET /api/info` reports `"tls": false`
-and an empty `fingerprint`. S1 flips `tls` to `true`, adds the certificate
-fingerprint, and keeps every JSON shape below unchanged. Clients must treat
-`tls`/`fingerprint` as informational and must not downgrade silently once TLS
-is required.
+TLS details:
+
+- On first start the daemon mints a local CA (`CN=bdrop local CA`) and two P-256
+  leaves signed by it: `ip.pem` for the primary LAN IPv4 address (or `127.0.0.1`
+  when offline) and `localhost.pem` for the DNS name `localhost`. `ip.pem` is the
+  fallback identity (connections without SNI, e.g. by IP address);
+  `localhost.pem` is selected by SNI `localhost`. Material lives in
+  `<state_dir>/tls/` (`ca.pem`, `ca.key`, `ip.pem`, `ip.key`, `localhost.pem`,
+  `localhost.key`, `ip.host`, `fingerprint.txt`) and is regenerated when the
+  primary address changes.
+- `GET /api/info` reports `"tls": true`, the BLAKE3 fingerprint (hex) of the
+  leaf certificate, and `pairing_url`.
+- `bdrop send` / `bdrop info` probe `https://` first and fall back to `http://`
+  when the daemon runs with `--no-tls`. Over TLS they trust the local CA in
+  `<state_dir>/tls/ca.pem` (pass `--state <dir>` when the daemon uses a
+  non-default state dir) and dial `127.0.0.1` as `localhost` so the
+  certificate's `localhost` identity matches.
+- HTTP/2 is not served: Blood 0.0.22's TLS reactor speaks HTTP/1.1 only (ALPN
+  values other than `http/1.1` fail closed) and `H2Socket` has no App/Exchange
+  integration. Clients that offer `h2` negotiate `http/1.1`.
+- The certificate is self-signed: browsers show a warning on first visit
+  (accept once); the CLI verifies the chain against the local CA.
 
 Request bodies:
 
@@ -289,14 +307,20 @@ Server identity and capabilities.
   "chunk_size": 4194304,
   "pairing_required": true,
   "pin_length": 6,
-  "tls": false,
-  "fingerprint": "",
+  "tls": true,
+  "fingerprint": "234a81f1b446d13441249dbcc564f9b935132bd5120e88b684372f1c01c4b4b1",
+  "pairing_url": "https://192.168.1.153:7717/?t=0123456789abcdef0123456789abcdef",
   "receive_dir": "C:/Users/marki/.bdrop/received",
   "auto_accept": true,
   "started_ms": 1798258294712,
   "transfers": 5
 }
 ```
+
+`tls` is `false` only when the daemon runs with `--no-tls` (then `fingerprint` is
+empty). `pairing_url` is the URL the web UI / QR code should open:
+`https://<lan-ip>:<port>/?t=<token>` (`http://` with `--no-tls`, `127.0.0.1`
+when no LAN address is known).
 
 ### 4.2 `POST /api/offer` — pairing token
 
@@ -416,8 +440,15 @@ Returns the stored file of a `complete` transfer.
   `Content-Disposition: attachment; filename="<name>"`,
   `X-Bdrop-Hash: <manifest.hash>`.
 
-Range requests are reserved for v0.1.0 (S1); the skeleton always returns the
-whole file.
+`Accept-Ranges: bytes` is sent on every download response. A `Range` header is
+honoured:
+
+- `bytes=start-end`, `bytes=start-` and `bytes=-suffix` -> `206 Partial Content` with
+  `Content-Range: bytes start-end/total` and the requested slice as the body.
+- A syntactically valid range outside the file (or `end < start`) ->
+  `416 Range Not Satisfiable` with `Content-Range: bytes */<total>`.
+- Malformed or multi-range headers are ignored and the whole file is returned
+  (`200`).
 
 ### 4.5 `GET /api/events?since=<seq>&limit=<n>` — pairing token
 
@@ -454,9 +485,27 @@ Event kinds: `transfer.offered`, `transfer.accepted`, `transfer.progress`,
 
 Polling: start with `since=0`, then pass the previous `next` as `since`.
 `next` equals the last returned `seq` (or `since` when nothing is new);
-`latest` is the newest sequence number the server has. S1 replaces the poll
-with an SSE/WebSocket stream carrying the same `Event` objects; `since`
-remains the resume cursor.
+`latest` is the newest sequence number the server has.
+
+SSE: send `Accept: text/event-stream` (or `?stream=1`) and the same endpoint
+answers `200 text/event-stream` with `Cache-Control: no-cache` and
+`X-Accel-Buffering: no`:
+
+```
+retry: 1000
+
+id: 1
+event: transfer.offered
+data: {"seq":1,"kind":"transfer.offered", ...}
+
+```
+
+Each frame carries `id: <seq>`, `event: <kind>` and `data: <Event JSON>`.
+The stream is a bounded snapshot: it sends the events with `seq > since` (at most
+`limit`) and closes, so `EventSource` reconnects after `retry` ms with
+`Last-Event-ID: <last seq>`, which the server uses as `since` when no `since`
+query parameter is given. Without the SSE request headers the endpoint
+returns the JSON `EventsResponse` above.
 
 ### 4.6 `GET /api/transfers` — pairing token
 
@@ -553,10 +602,12 @@ over multiple streams/connections; nothing in the wire contract changes.
    `pin` (6 digits) and `token` (32 hex) and writes it atomically. It prints
    both on startup; `bdrop info` prints them again.
 2. The QR payload is the pairing URL
-   `http://<host>:<port>/?t=<pairing_token>` with `&fp=<fingerprint>` appended
-   when TLS is on (`t` omitted only if pairing is disabled). It is an
-   `http://` URL so a phone camera opens the web UI directly; the web UI
-   accepts the token from `?t=` or `#pair=` and stores it in `localStorage`.
+   `https://<lan-ip>:<port>/?t=<pairing_token>` (`http://` with `--no-tls`),
+   also reported as `pairing_url` in `GET /api/info`. `discovery.blood`'s
+   `qr_payload(host, port, fingerprint, token, tls)` builds the same URL with
+   `&fp=<fingerprint>` appended when a fingerprint is given (`tls` defaults to
+   `false`, i.e. the `http://` form for `--no-tls` daemons). The web UI accepts
+   the token from `?t=` or `#pair=` and stores it in `localStorage`.
 3. Clients send `Authorization: Bearer <pin-or-token>` on every control
    request. `bdrop send` resolves the token from `--token`, then
    `BDROP_TOKEN`, then `<state_dir>/pairing.json` (so a send on the daemon
@@ -637,9 +688,13 @@ over multiple streams/connections; nothing in the wire contract changes.
   stored, and the assembled file is verified against `hash` before it is
   published. A failed file is removed, never published.
 - **Partial files** live under `<state_dir>/parts/` and are never served.
-- TLS 1.3 with a self-signed certificate (fingerprint shown in QR/CLI) is
-  required for the v0.1.0 release; the skeleton's plain HTTP is loopback-only
-  by default and reports `"tls": false`.
+- **TLS:** TLS 1.3 is on by default with a self-signed local CA; the leaf
+  fingerprint is printed at startup and reported by `/api/info`. `--no-tls`
+  serves plain HTTP for local debugging only (`"tls": false`). Blood's TLS
+  stack is pre-alpha and unaudited; the pairing token and download tokens are
+  still required on every request, so a TLS downgrade never exposes the API.
+- **Range:** `Range` is only honoured after the download token check; it never
+  exposes bytes of a transfer the caller cannot already download.
 
 ## 9. Versioning and seam roadmap
 
