@@ -232,6 +232,20 @@ fn where_tool(name: str) -> Option<str> needs { std.sys.Process } {
     let cmd: std.sys.Command = std.sys.command("where.exe")
     std.sys.arg(mut cmd, "${name}.exe")
     let out: std.sys.Output = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => return which_tool(name),
+        std.sys.Nonzero { .. } => return which_tool(name),
+    }
+    let line: str = first_line(out.stdout.trim())
+    if line.is_empty() {
+        return which_tool(name)
+    }
+    .Some(line)
+}
+
+fn which_tool(name: str) -> Option<str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("which")
+    std.sys.arg(mut cmd, name)
+    let out: std.sys.Output = try { std.sys.Process.run(cmd)? } catch {
         std.sys.IoError { .. } => return .None,
         std.sys.Nonzero { .. } => return .None,
     }
