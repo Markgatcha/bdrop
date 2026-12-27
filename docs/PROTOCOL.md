@@ -67,7 +67,8 @@ On first run the daemon generates and persists `<state_dir>/pairing.json`:
 
 - `pin` — 6 decimal digits, shown on the daemon console and by `bdrop info`.
 - `token` — 32 lowercase hex characters (128 bits), embedded in the QR URL
-  (`bdrop://<host>:<port>/?fp=<fingerprint>&t=<token>`).
+  (`http(s)://<host>:<port>/?t=<token>`, with `&fp=<fingerprint>` appended when
+  TLS is on; see §6).
 
 Every control endpoint except `GET /api/info` and the static web assets
 requires the pairing token as either the PIN or the QR token:
@@ -641,9 +642,10 @@ over multiple streams/connections; nothing in the wire contract changes.
   `advertise_close` run the responder on port 5353 (Windows: `ws2_32` FFI
   socket with `SO_REUSEADDR`, because the DNS Client service already owns
   5353 and `std.sys.Net.bind` sets `SO_EXCLUSIVEADDRUSE`).
-- QR: `qr_payload(host, port, fingerprint, token)` builds the pairing URL;
-  `qr_matrix` / `qr_svg` / `qr_png` / `qr_terminal` render it (byte mode, ECC
-  M, versions 1-10, up to 213 bytes).
+- QR: `qr_payload(host, port, fingerprint, token, tls)` builds the pairing URL
+  (`http://` by default, `https://` when `tls` is true); `qr_matrix` / `qr_svg` /
+  `qr_png` / `qr_terminal` render it (byte mode, ECC M, versions 1-10, up to
+  213 bytes).
 - Firewall: inbound TCP 7717 (and UDP 5353 for peer discovery) must be allowed
   on the active network profile; the daemon must bind `0.0.0.0` (S1) for a
   phone to reach it.
@@ -707,7 +709,7 @@ and the server answers `400 unsupported_protocol` for other values.
 | S1 Transport | TLS 1.3 + HTTP/2 listener, SSE/WebSocket `/api/events`, `Range` downloads, `tls: true` + `fingerprint` in `/api/info`. |
 | S2 Transfer engine | Parallel chunk streams, pipelining, backpressure; same endpoints and acks. |
 | S3 Compression | `compression: "zstd"` per-chunk frames and `"jxl"` lossless JPEG recompression; `hash`/`original_size` keep covering the original bytes. Implemented in `compress.blood` (3.7); manifest validation + receive path wiring is the remaining integration step. |
-| S4 Discovery & pairing | **Landed:** mDNS `_bdrop._tcp.local` announce/browse, QR encoder + SVG/PNG/terminal renderers, `http://` pairing URL, PIN rotation/expiry. Open: cert fingerprint in `fp` (with S1 TLS), `bdrop discover` CLI wiring (S6). |
+| S4 Discovery & pairing | **Landed:** mDNS `_bdrop._tcp.local` announce/browse, QR encoder + SVG/PNG/terminal renderers, `http(s)://` pairing URL (`qr_payload` takes `tls` and optional `fp`), PIN rotation/expiry. Open: `bdrop discover` CLI wiring (S6); `/api/info` `pairing_url` does not carry `fp` yet. |
 | S5 Web UI | Richer UI over the same API; QR pairing link. |
 | S6 CLI & store | `bdrop receive`, `bdrop discover`, journaled history. |
 | S7 Bench & tests | Harness and results; no protocol change. |
