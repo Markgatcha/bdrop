@@ -9,12 +9,15 @@ namespace bdrop
 //   `cjxl.exe` / `djxl.exe`. The reconstructed JPEG is byte-identical to the
 //   original; `hash` always covers the original JPEG bytes, so a round trip
 //   is bit-exact by construction. Only JPEGs (magic `FF D8 FF`) are
-//   attempted, the JXL is used only when it is smaller than the JPEG, and
-//   any tool failure falls back to the original bytes.
+//   attempted, the JXL is used only when it is smaller than the JPEG and
+//   decodes back to the original bytes (BLAKE3 match), and any tool failure
+//   falls back to the original bytes. `jxl_decode_verified` repeats the
+//   length + hash check on receive against the manifest hash.
 //
 // Tools are resolved from `BDROP_CJXL` / `BDROP_DJXL`, then `PATH`
 // (`where.exe` / `which`), then the WinGet libjxl package, then `bin/`
-// beside the `bdrop` executable.
+// beside the `bdrop` executable. Temp files go to `BDROP_TMP` when set,
+// else `TEMP` / `TMP` / `TMPDIR`, and are removed after every call.
 
 /// Whether this build can transfer files with `mode`.
 pub fn compression_supported(mode: str) -> bool {
@@ -91,7 +94,8 @@ pub fn jxl_available() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process 
 }
 
 /// Lossless JPEG -> JXL transcode. Returns the JXL bytes only when `bytes`
-/// is a JPEG, `cjxl` succeeds, and the JXL is strictly smaller.
+/// is a JPEG, `cjxl` succeeds, the JXL is strictly smaller, and decoding it
+/// back with `djxl` reproduces the original bytes (BLAKE3 match).
 pub fn jxl_encode(bytes: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if !jxl_recompressible(bytes) {
         return .None
@@ -100,11 +104,16 @@ pub fn jxl_encode(bytes: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.En
     if cjxl.is_empty() {
         return .None
     }
+    let djxl: str = find_tool("djxl") ?? ""
+    if djxl.is_empty() {
+        return .None
+    }
     let dir: str = temp_dir()
     let tag: str = hash_bytes(bytes)[0..16].clone()
     let pid: u64 = std.sys.Process.pid().to_u64()
-    let in_path: str = std.path.join(dir, "bdrop-jxl-${pid}-${tag}.jpg")
-    let out_path: str = std.path.join(dir, "bdrop-jxl-${pid}-${tag}.jxl")
+    let uniq: u64 = std.sync.next_unique_id()
+    let in_path: str = std.path.join(dir, "bdrop-jxl-${pid}-${uniq}-${tag}.jpg")
+    let out_path: str = std.path.join(dir, "bdrop-jxl-${pid}-${uniq}-${tag}.jxl")
     std.sys.Fs.write(in_path, std.slice.to_vec(bytes)) catch { std.sys.IoError { .. } => return .None }
     let ok: bool = run_tool(cjxl, ["--lossless_jpeg=1", in_path.clone(), out_path.clone()])
     let jxl: Vec<u8> = if ok && file_exists(out_path) {
@@ -112,9 +121,17 @@ pub fn jxl_encode(bytes: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.En
     } else {
         []
     }
-    std.sys.Fs.remove(in_path) catch { std.sys.IoError { .. } => () }
-    std.sys.Fs.remove(out_path) catch { std.sys.IoError { .. } => () }
+    remove_quiet(in_path)
+    remove_quiet(out_path)
     if !ok || jxl.len() == 0 || jxl.len() >= bytes.len {
+        return .None
+    }
+    let back: Option<Vec<u8>> = decode_with(djxl, jxl[0..jxl.len()], bytes.len)
+    if back is .None {
+        return .None
+    }
+    let jpg: Vec<u8> = back ?? return .None
+    if hash_bytes(jpg[0..jpg.len()]) != hash_bytes(bytes) {
         return .None
     }
     .Some(jxl)
@@ -130,11 +147,30 @@ pub fn jxl_decode(bytes: [u8], original_len: u64) -> Option<Vec<u8>> needs { std
     if djxl.is_empty() {
         return .None
     }
+    decode_with(djxl, bytes, original_len)
+}
+
+/// Lossless JXL -> JPEG decode with the manifest hash check: returns the
+/// reconstructed JPEG only when `djxl` succeeds, the result is exactly
+/// `original_len` bytes, and its BLAKE3 equals `expected_hash`.
+pub fn jxl_decode_verified(bytes: [u8], original_len: u64, expected_hash: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let jpg: Vec<u8> = jxl_decode(bytes, original_len) ?? return .None
+    if hash_bytes(jpg[0..jpg.len()]) != expected_hash {
+        return .None
+    }
+    .Some(jpg)
+}
+
+fn decode_with(djxl: str, bytes: [u8], original_len: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if bytes.len < 2 {
+        return .None
+    }
     let dir: str = temp_dir()
     let tag: str = hash_bytes(bytes)[0..16].clone()
     let pid: u64 = std.sys.Process.pid().to_u64()
-    let in_path: str = std.path.join(dir, "bdrop-jxl-${pid}-${tag}.jxl")
-    let out_path: str = std.path.join(dir, "bdrop-jxl-${pid}-${tag}.out.jpg")
+    let uniq: u64 = std.sync.next_unique_id()
+    let in_path: str = std.path.join(dir, "bdrop-jxl-${pid}-${uniq}-${tag}.jxl")
+    let out_path: str = std.path.join(dir, "bdrop-jxl-${pid}-${uniq}-${tag}.out.jpg")
     std.sys.Fs.write(in_path, std.slice.to_vec(bytes)) catch { std.sys.IoError { .. } => return .None }
     let ok: bool = run_tool(djxl, [in_path.clone(), out_path.clone()])
     let jpg: Vec<u8> = if ok && file_exists(out_path) {
@@ -142,19 +178,29 @@ pub fn jxl_decode(bytes: [u8], original_len: u64) -> Option<Vec<u8>> needs { std
     } else {
         []
     }
-    std.sys.Fs.remove(in_path) catch { std.sys.IoError { .. } => () }
-    std.sys.Fs.remove(out_path) catch { std.sys.IoError { .. } => () }
+    remove_quiet(in_path)
+    remove_quiet(out_path)
     if !ok || jpg.len() != original_len {
         return .None
     }
     .Some(jpg)
 }
 
+fn remove_quiet(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () }
+}
+
 fn file_exists(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
 }
 
-fn temp_dir() -> str needs { std.sys.Env } {
+fn temp_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("BDROP_TMP") is .Some(v) {
+        if !file_exists(v) {
+            std.sys.Fs.create_dir(v) catch { std.sys.IoError { .. } => () }
+        }
+        return v
+    }
     if std.sys.Env.var_non_empty("TEMP") is .Some(v) {
         return v
     }

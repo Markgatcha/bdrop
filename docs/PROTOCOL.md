@@ -259,32 +259,72 @@ chunk_hashes[i]` and a sender resumes by `chunk_hashes` as usual. The
 upload body is the frame; `ChunkHeader.size` stays the original chunk length.
 
 **`jxl` (whole file).** Only JPEGs (magic `FF D8 FF`) are attempted.
-`jxl_encode(jpeg)` returns the JXL bytes only when `cjxl` succeeds and the
-JXL is strictly smaller than the JPEG (lossless JPEG transcoding, not a pixel
-re-encode); otherwise the sender falls back to `"none"`. On receive,
-`jxl_decode(jxl, original_len)` returns the JPEG bytes, which must match
-`hash` and `original_size`; a mismatch fails the transfer
-(`file_hash_mismatch`) rather than delivering wrong bytes. Because the JXL
-is a single byte stream, `size`, `chunks`, `chunk_hashes` and `tree_root`
-describe the JXL bytes while `hash` and `original_size` describe the JPEG.
+`jxl_encode(jpeg)` returns the JXL bytes only when `cjxl` succeeds, the JXL
+is strictly smaller than the JPEG (lossless JPEG transcoding, not a pixel
+re-encode), and decoding the JXL back with `djxl` reproduces the original
+JPEG byte-for-byte (BLAKE3 match); otherwise it returns `None` and the sender
+falls back to `"none"`. On receive, `jxl_decode(jxl, original_len)` returns
+the JPEG bytes only when `djxl` succeeds and the length matches, and
+`jxl_decode_verified(jxl, original_len, expected_hash)` additionally checks
+`BLAKE3(result) == expected_hash` (the manifest `hash`); a mismatch fails the
+transfer (`file_hash_mismatch`) rather than delivering wrong bytes. Because
+the JXL is a single byte stream, `size`, `chunks`, `chunk_hashes` and
+`tree_root` describe the JXL bytes while `hash` and `original_size` describe
+the JPEG.
 
 **Guards (both modes).** A non-JPEG input is never passed to `cjxl`
 (`--lossless_jpeg=1` exits 0 on non-JPEG input and silently produces a lossy
 VarDCT JXL). CMYK and truncated JPEGs make `cjxl` exit non-zero: the sender
 falls back to the original bytes. Tiny JPEGs whose JXL would be larger are
 skipped. Any tool failure (missing `cjxl`/`djxl`, non-zero exit, missing
-output) falls back to `"none"` on send and fails the transfer on receive.
+output, decode-back mismatch) falls back to `"none"` on send and fails the
+transfer on receive.
 
-**Tools.** `cjxl` and `djxl` (libjxl 0.13.0) are resolved from
-`BDROP_CJXL` / `BDROP_DJXL`, then `PATH` (`where.exe`), then the WinGet
-libjxl package, then `bin/` beside the `bdrop` executable. `zstd` is built
-into Blood (`std.compress.zstd`) and needs no external tool.
-`compression_supported(mode)` reports `none`, `zstd` and `jxl`.
+**Tools and temp files.** `cjxl` and `djxl` (libjxl 0.13.0) are resolved from
+`BDROP_CJXL` / `BDROP_DJXL`, then `PATH` (`where.exe` / `which`), then the
+WinGet libjxl package, then `bin/` beside the `bdrop` executable. `zstd` is
+built into Blood (`std.compress.zstd`) and needs no external tool.
+`compression_supported(mode)` reports `none`, `zstd` and `jxl`. Temp files
+are written under `BDROP_TMP` when set (created if missing), else
+`TEMP` / `TMP` / `TMPDIR`, use a per-call unique name, and are removed after
+every call.
 
-**Manifest validation.** `validate_manifest` in `protocol.blood` still
-accepts only `"none"` in the skeleton; enabling `"zstd"`/`"jxl"` there (and
-the matching receive path in `transfer.blood` / `transport.blood`) is the
-integration step for the transfer seams.
+**Integration steps (transfer / transport / protocol seams).** `compress.blood`
+is not yet called from the transfer path; wiring it in takes four changes:
+
+1. `protocol.blood` `validate_manifest`: accept `COMP_ZSTD` and `COMP_JXL`.
+   For `"none"` and `"zstd"` require `original_size == size`; for `"jxl"`
+   allow `original_size != size` (it is the original JPEG length). The
+   existing `hash` / `chunks` / `chunk_hashes` / `tree_root` checks stay over
+   the wire bytes.
+2. `transfer.blood` `send_file`: for `"zstd"`, build the manifest over the
+   original file as today, then upload `compress_chunk("zstd", chunk_i)` as
+   the body of chunk `i` (the server still expects
+   `chunk_len(size, chunk_size, i)` decoded bytes and checks `chunk_hashes[i]`
+   after decompression). For `"jxl"`, read the file and call
+   `jxl_encode(bytes)`; when it returns `Some(jxl)` build the manifest over
+   the JXL bytes (`size` = JXL length, `chunks`, `chunk_hashes`, `tree_root`
+   over the JXL), then set `hash = BLAKE3(original JPEG)`,
+   `original_size = JPEG length`, `compression = "jxl"`; when it returns
+   `None` send the file unchanged with `"none"`.
+3. `transport.blood` `handle_upload` / `store_chunk` / `finalize_transfer`:
+   for `"zstd"`, replace the body with
+   `decompress_chunk("zstd", body, chunk_len(size, chunk_size, index))` before
+   the size check, `verify_chunk` and `write_at` (reject `None` with
+   `422 chunk_hash_mismatch`). For `"jxl"`, store the uploaded JXL chunks
+   as-is (they are verified against `chunk_hashes`); in `finalize_transfer`
+   reassemble the JXL bytes, call
+   `jxl_decode_verified(jxl, manifest.original_size, manifest.hash)`, and
+   publish the reconstructed JPEG to `receive_dir` (fail with
+   `file_hash_mismatch` when it returns `None`). Because the receiver
+   reconstructs the original bytes before publishing, `/api/download/{id}`
+   and the receive directory always serve the original file.
+4. Capabilities: `compress_chunk`, `decompress_chunk`, `jxl_encode`,
+   `jxl_decode`, `jxl_decode_verified` and `jxl_available` need
+   `{ std.sys.Fs, std.sys.Env, std.sys.Process }`; add `std.sys.Env` and
+   `std.sys.Process` to the `needs` of `send_file`, `handle_upload`,
+   `store_chunk` and `finalize_transfer` (or the functions that call them).
+   `zstd_compress` / `zstd_decompress` are pure.
 
 ## 4. Endpoints
 
@@ -708,7 +748,7 @@ and the server answers `400 unsupported_protocol` for other values.
 |---|---|
 | S1 Transport | TLS 1.3 + HTTP/2 listener, SSE/WebSocket `/api/events`, `Range` downloads, `tls: true` + `fingerprint` in `/api/info`. |
 | S2 Transfer engine | Parallel chunk streams, pipelining, backpressure; same endpoints and acks. |
-| S3 Compression | `compression: "zstd"` per-chunk frames and `"jxl"` lossless JPEG recompression; `hash`/`original_size` keep covering the original bytes. Implemented in `compress.blood` (3.7); manifest validation + receive path wiring is the remaining integration step. |
+| S3 Compression | `compression: "zstd"` per-chunk frames and `"jxl"` lossless JPEG recompression; `hash`/`original_size` keep covering the original bytes. Implemented in `compress.blood` (3.7); manifest validation + transfer/transport wiring is the remaining integration step (steps in 3.7). |
 | S4 Discovery & pairing | **Landed:** mDNS `_bdrop._tcp.local` announce/browse, QR encoder + SVG/PNG/terminal renderers, `http(s)://` pairing URL (`qr_payload` takes `tls` and optional `fp`), PIN rotation/expiry. Open: `bdrop discover` CLI wiring (S6); `/api/info` `pairing_url` does not carry `fp` yet. |
 | S5 Web UI | Richer UI over the same API; QR pairing link. |
 | S6 CLI & store | `bdrop receive`, `bdrop discover`, journaled history. |
