@@ -100,10 +100,13 @@ test "qr payload follows the scheme" {
 test "pairing url follows tls and lan ip" {
     let cfg = tt_tls_cfg()
     assert pairing_url(cfg) == "https://192.168.1.153:7717/?t=0123456789abcdef0123456789abcdef"
+    assert pairing_url_base(cfg) == "https://192.168.1.153:7717/"
     cfg.tls = false
     assert pairing_url(cfg) == "http://192.168.1.153:7717/?t=0123456789abcdef0123456789abcdef"
+    assert pairing_url_base(cfg) == "http://192.168.1.153:7717/"
     cfg.lan_ip = ""
     assert pairing_url(cfg) == "http://127.0.0.1:7717/?t=0123456789abcdef0123456789abcdef"
+    assert pairing_url_base(cfg) == "http://127.0.0.1:7717/"
 }
 
 test "sse frame carries id, event and json data" {
@@ -134,7 +137,27 @@ test "info reports tls, fingerprint and pairing url" {
         let t = tt_body_text(r)
         assert t.contains("\"tls\":true")
         assert t.contains("\"fingerprint\":\"fp123\"")
-        assert t.contains("\"pairing_url\":\"https://192.168.1.153:7717/?t=0123456789abcdef0123456789abcdef\"")
+        assert t.contains("\"port\":7717")
+        assert t.contains("\"pairing_url\":\"https://192.168.1.153:7717/\"")
+        assert !t.contains("0123456789abcdef0123456789abcdef")
+        assert !t.contains("?t=")
+
+        let bad = http.call(.Get, "/api/info", "Authorization: Bearer ffffffffffffffffffffffffffffffff\r\n")
+        assert bad.status == 200
+        let bt = tt_body_text(bad)
+        assert bt.contains("\"pairing_url\":\"https://192.168.1.153:7717/\"")
+        assert !bt.contains("0123456789abcdef0123456789abcdef")
+
+        let auth = http.call(.Get, "/api/info", tt_auth_only())
+        assert auth.status == 200
+        let at = tt_body_text(auth)
+        assert at.contains("\"tls\":true")
+        assert at.contains("\"fingerprint\":\"fp123\"")
+        assert at.contains("\"pairing_url\":\"https://192.168.1.153:7717/?t=0123456789abcdef0123456789abcdef\"")
+
+        let pin = http.call(.Get, "/api/info", "Authorization: Bearer 123456\r\n")
+        assert pin.status == 200
+        assert tt_body_text(pin).contains("\"pairing_url\":\"https://192.168.1.153:7717/?t=0123456789abcdef0123456789abcdef\"")
     }
 }
 

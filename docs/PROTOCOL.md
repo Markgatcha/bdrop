@@ -71,7 +71,9 @@ On first run the daemon generates and persists `<state_dir>/pairing.json`:
   TLS is on; see §6).
 
 Every control endpoint except `GET /api/info` and the static web assets
-requires the pairing token as either the PIN or the QR token:
+requires the pairing token as either the PIN or the QR token. `GET /api/info`
+answers without auth, but only reveals the token-bearing `pairing_url` to a
+caller that presents a valid bearer token (see §4.1):
 
 ```
 Authorization: Bearer <pin-or-token>
@@ -334,9 +336,15 @@ All JSON responses carry `"protocol": 1`. Errors use the `ErrorBody` shape:
 { "protocol": 1, "error": "unauthorized", "message": "pairing token required (Authorization: Bearer <PIN or QR token>)", "status": 401 }
 ```
 
-### 4.1 `GET /api/info` — no auth
+### 4.1 `GET /api/info` — no auth required; `pairing_url` token needs auth
 
-Server identity and capabilities.
+Server identity and capabilities. `tls`, `fingerprint`, `port` and the rest of
+the identity fields are public. `pairing_url` carries the pairing token only
+when the request presents a valid `Authorization: Bearer <pin-or-token>`;
+unauthenticated (or wrongly authenticated) callers get the base URL without
+`?t=` so the token is never disclosed on the LAN without the PIN.
+
+Authenticated response:
 
 ```json
 {
@@ -358,10 +366,15 @@ Server identity and capabilities.
 }
 ```
 
+Unauthenticated response: the same document with
+`"pairing_url": "https://192.168.1.153:7717/"` (no `?t=<token>`).
+
 `tls` is `false` only when the daemon runs with `--no-tls` (then `fingerprint` is
 empty). `pairing_url` is the URL the web UI / QR code should open:
-`https://<lan-ip>:<port>/?t=<token>` (`http://` with `--no-tls`, `127.0.0.1`
-when no LAN address is known).
+`https://<lan-ip>:<port>/?t=<token>` when authenticated, and
+`https://<lan-ip>:<port>/` otherwise (`http://` with `--no-tls`, `127.0.0.1`
+when no LAN address is known). The web UI appends its stored token to the base
+URL once paired.
 
 ### 4.2 `POST /api/offer` — pairing token
 

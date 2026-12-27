@@ -81,6 +81,15 @@ pub fn pairing_url(cfg: ServerConfig) -> str {
     "${scheme}://${host}:${cfg.port}/?t=${cfg.pairing.token}"
 }
 
+/// Base URL of the web UI without the pairing token:
+/// `https://<lan-ip>:<port>/` (`http://` when TLS is off). Safe to return to
+/// unauthenticated callers of `GET /api/info`.
+pub fn pairing_url_base(cfg: ServerConfig) -> str {
+    let host: str = if !cfg.lan_ip.is_empty() { cfg.lan_ip.clone() } else { "127.0.0.1" }
+    let scheme: str = if cfg.tls { "https" } else { "http" }
+    "${scheme}://${host}:${cfg.port}/"
+}
+
 /// Outcome of parsing an HTTP `Range` request header against a file size.
 pub enum RangeResult {
     /// No usable `Range` header: answer with the whole file (200).
@@ -346,7 +355,8 @@ fn random_hex(nbytes: u64) -> Option<str> needs { std.sys.Random } {
     .Some(hex_encode(raw))
 }
 
-fn handle_info(st: ServerState) -> http.Response {
+fn handle_info(st: ServerState, authenticated: bool) -> http.Response {
+    let url: str = if authenticated { pairing_url(st.cfg) } else { pairing_url_base(st.cfg) }
     let info = InfoResponse {
         protocol: PROTOCOL_VERSION,
         name: "bdrop",
@@ -358,7 +368,7 @@ fn handle_info(st: ServerState) -> http.Response {
         pin_length: PIN_LEN,
         tls: st.cfg.tls,
         fingerprint: st.cfg.fingerprint.clone(),
-        pairing_url: pairing_url(st.cfg),
+        pairing_url: url,
         receive_dir: st.cfg.receive_dir.clone(),
         auto_accept: st.cfg.auto_accept,
         started_ms: st.started_ms,
@@ -760,7 +770,7 @@ pub layer BdropApp(move cfg: ServerConfig, move loaded: Vec<Transfer>, started_m
             return std.sync.Shared.with_mutex(state, { mut st => serve_web_file(st.cfg.web_dir, "style.css", "text/css; charset=utf-8") })
         }
         if rid == 3 {
-            return std.sync.Shared.with_mutex(state, { mut st => handle_info(st) })
+            return std.sync.Shared.with_mutex(state, { mut st => handle_info(st, pairing_ok(st.cfg, bearer)) })
         }
         if rid == 4 {
             return std.sync.Shared.with_mutex(state, { mut st => {
