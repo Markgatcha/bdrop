@@ -1,7 +1,7 @@
 namespace bdrop
 
 fn usage_text() -> str {
-    "bdrop ${VERSION} - hyper-fast file & image transfer (protocol ${PROTOCOL_VERSION})\n\nusage:\n  bdrop serve [--port 7717] [--host 0.0.0.0] [--dir <receive dir>] [--state <state dir>] [--web <web dir>] [--device <name>] [--manual-accept] [--no-tls]\n  bdrop send <file> <host:port> [--token <pairing token>] [--name <display name>] [--sender <device name>]\n  bdrop info [host:port]\n  bdrop receive [host:port]      (stub in the v0.1.0 skeleton; S6)\n  bdrop discover                 (stub in the v0.1.0 skeleton; S4)\n  bdrop --version\n  bdrop --help\n\nUploads require the pairing token printed by `bdrop serve` (or `bdrop info`):\npass --token, set BDROP_TOKEN, or run `bdrop send` on the daemon machine (it\nreads <state dir>/pairing.json). The pairing PIN works as a token too.\n\nexit codes: 0 success, 1 transfer/IO error, 2 usage error\n"
+    "bdrop ${VERSION} - hyper-fast file & image transfer (protocol ${PROTOCOL_VERSION})\n\nusage:\n  bdrop serve [--port 7717] [--host 0.0.0.0] [--dir <receive dir>] [--state <state dir>] [--web <web dir>] [--device <name>] [--manual-accept] [--no-tls]\n  bdrop send <file> <host:port> [--token <pairing token>] [--name <display name>] [--sender <device name>] [--streams N]\n  bdrop info [host:port]\n  bdrop receive [host:port]      (stub in the v0.1.0 skeleton; S6)\n  bdrop discover                 (stub in the v0.1.0 skeleton; S4)\n  bdrop --version\n  bdrop --help\n\nUploads require the pairing token printed by `bdrop serve` (or `bdrop info`):\npass --token, set BDROP_TOKEN, or run `bdrop send` on the daemon machine (it\nreads <state dir>/pairing.json). The pairing PIN works as a token too.\n\nexit codes: 0 success, 1 transfer/IO error, 2 usage error\n"
 }
 
 fn basename(path: str) -> str {
@@ -247,11 +247,15 @@ fn cmd_send(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
     let name: str = ""
     let sender: str = ""
     let state_dir: str = ""
+    let streams: u64 = DEFAULT_STREAMS
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
         if a == "--state" && i + 1 < args.len() {
             state_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--streams" && i + 1 < args.len() {
+            streams = parse_u64_flag(args[i + 1], "--streams") catch { Error { message } => { std.sys.Stdio.eprintln("bdrop: ${message}"); return 2 } }
             i += 2
         } else if a == "--token" && i + 1 < args.len() {
             token = args[i + 1].clone()
@@ -277,7 +281,7 @@ fn cmd_send(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
         }
     }
     if file.is_empty() || target.is_empty() {
-        std.sys.Stdio.eprintln("bdrop: usage: bdrop send <file> <host:port> [--token <token>] [--name <name>] [--sender <name>]")
+        std.sys.Stdio.eprintln("bdrop: usage: bdrop send <file> <host:port> [--token <token>] [--name <name>] [--sender <name>] [--streams N]")
         return 2
     }
     let hp_opt = parse_host_port(target)
@@ -318,7 +322,7 @@ fn cmd_send(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
     }
     let url = resolve_base_url(host, port)
     let timer = std.time.Timer.start()
-    let res = send_file(SendOptions { url: url.clone(), token: token.clone(), sender: sender.clone() }, file.clone(), name.clone())
+    let res = send_file_streams(SendOptions { url: url.clone(), token: token.clone(), sender: sender.clone() }, file.clone(), name.clone(), streams)
     let ms: u64 = timer.elapsed_ns() / 1_000_000
     if !res.ok {
         std.sys.Stdio.eprintln("bdrop: send failed: ${res.message}")
@@ -427,7 +431,8 @@ fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, BdropRoots, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    let client_cfg: http.ClientReactorConfig = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    provide { std.sys.Host, BdropRoots, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_cfg) } {
         run_cli()
     }
 }

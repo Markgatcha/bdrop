@@ -1,0 +1,96 @@
+namespace bdrop
+
+fn tt_pattern(n: u64, mul: u64) -> Vec<u8> {
+    let data: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        data.push(((i * mul) % 251).to_u8())
+        i += 1
+    }
+    data
+}
+
+test "transfer: missing_chunks lists unreceived chunks in order" {
+    let data = tt_pattern(CHUNK_SIZE * 2 + 10, 13)
+    let m = build_manifest("m.bin", data[0..data.len()], "tester", 1)
+    assert m.chunks == 3
+    let t = new_transfer("0123456789abcdef", m, "tok", 1, "in")
+    assert missing_chunks(t).len() == 3
+    t.received.push(0)
+    t.received.push(2)
+    let miss = missing_chunks(t)
+    assert miss.len() == 1 && miss[0] == 1
+    assert received_contains(t, 0) && !received_contains(t, 1) && received_contains(t, 2)
+}
+
+test "transfer: store_chunk is idempotent and accepts chunks out of order" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let data = tt_pattern(CHUNK_SIZE * 2 + 1234, 7)
+        let m = build_manifest("ooo.bin", data[0..data.len()], "tester", 1)
+        let t = new_transfer("0123456789abcdef", m, "tok", 1, "in")
+        t.part_path = part_path_for("/state", t.id)
+        t.status = STATUS_ACCEPTED
+        std.sys.Fs.make_dir_all("/state/parts") catch { std.sys.IoError { .. } => assert false }
+        std.sys.Fs.make_dir_all("/recv") catch { std.sys.IoError { .. } => assert false }
+
+        let c2 = chunk_bytes(data[0..data.len()], 2)
+        let o2 = store_chunk(mut t, 2, c2[0..c2.len()], 2)
+        assert o2.ok && !o2.complete && !o2.duplicate
+
+        let c0 = chunk_bytes(data[0..data.len()], 0)
+        let o0 = store_chunk(mut t, 0, c0[0..c0.len()], 3)
+        assert o0.ok && !o0.complete
+
+        let dup = store_chunk(mut t, 0, c0[0..c0.len()], 4)
+        assert dup.ok && dup.duplicate && !dup.complete
+        assert t.received.len() == 2
+        assert t.received_bytes == CHUNK_SIZE + 1234
+
+        let c1 = chunk_bytes(data[0..data.len()], 1)
+        let o1 = store_chunk(mut t, 1, c1[0..c1.len()], 5)
+        assert o1.ok && o1.complete
+        assert t.received.len() == 3
+        assert t.received[0] == 0 && t.received[1] == 1 && t.received[2] == 2
+
+        assert finalize_transfer(mut t, "/recv", 6)
+        assert t.status == STATUS_COMPLETE
+        let stored = std.sys.Fs.read("/recv/ooo.bin") catch { std.sys.IoError { .. } => [] }
+        assert stored.len() == data.len()
+        assert hash_bytes(stored[0..stored.len()]) == m.hash
+    }
+}
+
+test "transfer: finalize_transfer fails a corrupted part file and removes it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let data = tt_pattern(5000, 3)
+        let m = build_manifest("bad.bin", data[0..data.len()], "tester", 1)
+        let t = new_transfer("0123456789abcdef", m, "tok", 1, "in")
+        t.part_path = part_path_for("/state", t.id)
+        t.status = STATUS_ACCEPTED
+        std.sys.Fs.make_dir_all("/state/parts") catch { std.sys.IoError { .. } => assert false }
+        std.sys.Fs.make_dir_all("/recv") catch { std.sys.IoError { .. } => assert false }
+        let c0 = chunk_bytes(data[0..data.len()], 0)
+        let o0 = store_chunk(mut t, 0, c0[0..c0.len()], 2)
+        assert o0.ok && o0.complete
+
+        let bad = tt_pattern(5000, 0)
+        std.sys.Fs.write(t.part_path.clone(), bad.clone()) catch { std.sys.IoError { .. } => assert false }
+        assert !finalize_transfer(mut t, "/recv", 3)
+        assert t.status == STATUS_FAILED
+        assert t.error == ERR_FILE_HASH_MISMATCH
+        let exists = std.sys.Fs.exists(t.part_path.clone()) catch { std.sys.IoError { .. } => true }
+        assert !exists
+    }
+}
+
+test "transfer: unique_dest picks a free name" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/recv") catch { std.sys.IoError { .. } => assert false }
+        assert unique_dest("/recv", "photo.jpg") == "/recv/photo.jpg"
+        std.sys.Fs.write("/recv/photo.jpg", b"x") catch { std.sys.IoError { .. } => assert false }
+        assert unique_dest("/recv", "photo.jpg") == "/recv/photo (1).jpg"
+        std.sys.Fs.write("/recv/photo (1).jpg", b"x") catch { std.sys.IoError { .. } => assert false }
+        assert unique_dest("/recv", "photo.jpg") == "/recv/photo (2).jpg"
+        assert unique_dest("/recv", "noext") == "/recv/noext"
+    }
+}

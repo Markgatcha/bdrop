@@ -220,11 +220,26 @@ fn contains_u64(v: Vec<u64>, x: u64) -> bool {
     false
 }
 
+/// Chunks uploaded concurrently by `send_file` when no explicit stream count
+/// is given.
+pub const DEFAULT_STREAMS: u64 = 4
+
 /// Sender state machine: reads `path`, builds the manifest, offers it to the
 /// daemon at `opts.url`, uploads every chunk the server does not already hold
 /// (resume) and reports the outcome. A completed transfer with the same
 /// content hash short-circuits as a dedup hit.
+///
+/// Chunks are uploaded over `DEFAULT_STREAMS` concurrent streams.
 pub fn send_file(opts: SendOptions, path: str, name: str) -> SendResult needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    send_file_streams(opts, path, name, DEFAULT_STREAMS)
+}
+
+/// Like `send_file`, uploading up to `streams` chunks at once (`0` or `1` is
+/// sequential). Parallel sends hand `Client.execute_all` a batch of up to 64
+/// chunk requests with `streams` in flight, so the reactor client keeps its
+/// pooled connections busy across the batch; a sequential transport still
+/// completes every chunk in order.
+pub fn send_file_streams(opts: SendOptions, path: str, name: str, streams: u64) -> SendResult needs { std.sys.Fs, std.sys.Clock, http.Client } {
     let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return send_fail("cannot read '${path}'") }
     let now_ms: u64 = std.time.wall_ns().to_u64() / 1_000_000
     let manifest = build_manifest(name.clone(), data[0..data.len()], opts.sender.clone(), now_ms)
@@ -252,26 +267,70 @@ pub fn send_file(opts: SendOptions, path: str, name: str) -> SendResult needs { 
     if or.status == STATUS_COMPLETE {
         return SendResult { ok: true, id: or.id.clone(), hash: manifest.hash.clone(), size: manifest.size, chunks: manifest.chunks, uploaded_chunks: 0, skipped_chunks: manifest.chunks, dedup: or.dedup, message: "" }
     }
-    let uploaded: u64 = 0
-    let skipped: u64 = 0
+    let missing: Vec<u64> = []
     let i: u64 = 0
     while i < manifest.chunks {
-        if contains_u64(or.received_chunks, i) {
-            skipped += 1
-        } else {
-            let chunk = chunk_bytes(data[0..data.len()], i)
-            let url = "${opts.url}/api/upload/${or.id}?chunk=${i}"
+        if !contains_u64(or.received_chunks, i) {
+            missing.push(i)
+        }
+        i += 1
+    }
+    let skipped: u64 = manifest.chunks - missing.len()
+    let width: u64 = if streams == 0 { 1 } else { streams }
+    let uploaded: u64 = 0
+    if width <= 1 {
+        let i: u64 = 0
+        while i < missing.len() {
+            let idx: u64 = missing[i]
+            let chunk = chunk_bytes(data[0..data.len()], idx)
+            let url = "${opts.url}/api/upload/${or.id}?chunk=${idx}"
             let creq0 = http.ClientRequest.post(url).with_bearer(opts.token) catch { _ => return send_fail("invalid pairing token for Authorization header") }
             let creq = creq0.with_bytes_body(chunk)
-            let cresp = http.Client.execute(creq) catch { _ => return send_fail("cannot reach ${opts.url} while uploading chunk ${i}") }
+            let cresp = http.Client.execute(creq) catch { _ => return send_fail("cannot reach ${opts.url} while uploading chunk ${idx}") }
             let cstatus: u16 = cresp.status
             let cbody: str = cresp.text() catch { _ => "" }
             if cstatus != 200 {
-                return send_fail("chunk ${i}/${manifest.chunks}: ${error_message_from(cstatus, cbody)}")
+                return send_fail("chunk ${idx}/${manifest.chunks}: ${error_message_from(cstatus, cbody)}")
             }
             uploaded += 1
+            i += 1
         }
-        i += 1
+        return SendResult { ok: true, id: or.id.clone(), hash: manifest.hash.clone(), size: manifest.size, chunks: manifest.chunks, uploaded_chunks: uploaded, skipped_chunks: skipped, dedup: false, message: "" }
+    }
+    let batch: u64 = std.num.min<u64>(std.num.max<u64>(width, width * 16u64), 64u64)
+    let pos: u64 = 0
+    while pos < missing.len() {
+        let end: u64 = std.num.min<u64>(pos + batch, missing.len())
+        let reqs: Vec<http.ClientRequest> = []
+        let k: u64 = pos
+        while k < end {
+            let idx: u64 = missing[k]
+            let chunk = chunk_bytes(data[0..data.len()], idx)
+            let url = "${opts.url}/api/upload/${or.id}?chunk=${idx}"
+            let creq0 = http.ClientRequest.post(url).with_bearer(opts.token) catch { _ => return send_fail("invalid pairing token for Authorization header") }
+            reqs.push(creq0.with_bytes_body(chunk))
+            k += 1
+        }
+        let results: Vec<Result<http.ClientResponse, http.ClientError>> = http.Client.execute_all(reqs[0..reqs.len()], width)
+        let r: u64 = 0
+        while r < results.len() {
+            let idx: u64 = missing[pos + r]
+            match results[r] {
+                .Ok(cresp) => {
+                    let cstatus: u16 = cresp.status
+                    let cbody: str = cresp.text() catch { _ => "" }
+                    if cstatus != 200 {
+                        return send_fail("chunk ${idx}/${manifest.chunks}: ${error_message_from(cstatus, cbody)}")
+                    }
+                    uploaded += 1
+                },
+                .Err(_) => {
+                    return send_fail("cannot reach ${opts.url} while uploading chunk ${idx}")
+                },
+            }
+            r += 1
+        }
+        pos = end
     }
     SendResult { ok: true, id: or.id.clone(), hash: manifest.hash.clone(), size: manifest.size, chunks: manifest.chunks, uploaded_chunks: uploaded, skipped_chunks: skipped, dedup: false, message: "" }
 }
