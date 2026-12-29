@@ -47,7 +47,7 @@
       </div>
       <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Choose files to send">
         <div class="dz-icon" aria-hidden="true">↑</div>
-        <p><strong>Drop files here</strong> or <span class="link">browse</span></p>
+        <p><strong id="dz-title">Drop files here</strong> <span id="dz-or">or <span class="link">browse</span></span></p>
         <p class="muted small">Chunked, hashed with BLAKE3, resumable</p>
         <input id="file-input" type="file" multiple hidden>
       </div>
@@ -63,6 +63,7 @@
         <h2>Transfers</h2>
         <button id="refresh-btn" class="ghost small" type="button">Refresh</button>
       </div>
+      <p class="error" id="transfers-error" hidden></p>
       <ul id="transfers" class="list"></ul>
       <p class="muted" id="transfers-empty">No transfers yet.</p>
     </section>

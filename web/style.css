@@ -361,6 +361,8 @@ details.card[open] summary::before { transform: rotate(90deg); }
   .icon-btn { width: 42px; height: 42px; }
   .dropzone { padding: 22px 12px; }
   .qr { max-width: 210px; }
+  .item-top { flex-wrap: wrap; }
+  .item-actions { flex-wrap: wrap; }
 }
 
 @media (prefers-reduced-motion: reduce) {

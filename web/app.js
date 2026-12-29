@@ -514,6 +514,8 @@ const state = {
   uploadBusy: false,
   paired: false,
   qrFor: "",
+  sseRetryMs: 800,
+  sseEmpty: 0,
 };
 
 function loadToken() {
@@ -629,23 +631,39 @@ function lanAddress() {
   return "";
 }
 
+function isLoopbackHost(host) {
+  const h = String(host || "").toLowerCase();
+  return !h || h === "localhost" || h === "::1" || h === "[::1]" || /^127\./.test(h);
+}
+
+function withPairParams(url) {
+  const info = state.info || {};
+  let out = url;
+  if (state.token && !/[?&]t=/.test(out)) out += (out.indexOf("?") >= 0 ? "&" : "?") + "t=" + encodeURIComponent(state.token);
+  if (info.fingerprint && !/[?&]fp=/.test(out)) out += (out.indexOf("?") >= 0 ? "&" : "?") + "fp=" + encodeURIComponent(info.fingerprint);
+  return out;
+}
+
 function pairingUrl() {
   const info = state.info || {};
-  const given = firstString(info.pairing_url, info.pair_url, info.qr_url, info.url, info.lan_url);
-  if (given && /^https?:\/\//i.test(given)) {
-    if (given.indexOf("t=") >= 0 || !state.token) return given;
-    return given + (given.indexOf("?") >= 0 ? "&" : "?") + "t=" + encodeURIComponent(state.token);
-  }
   if (!state.token) return "";
-  const scheme = info.tls ? "https" : "http";
-  const port = info.port || location.port || 7717;
-  const ip = lanAddress();
-  if (ip) return scheme + "://" + ip + ":" + port + "/?t=" + encodeURIComponent(state.token);
-  const host = location.hostname;
-  if (host && host !== "localhost" && host !== "127.0.0.1" && host !== "::1" && host !== "[::1]") {
-    return location.origin + "/?t=" + encodeURIComponent(state.token);
+  const given = firstString(info.pairing_url, info.pair_url, info.qr_url, info.url, info.lan_url);
+  let url = "";
+  if (given && /^https?:\/\//i.test(given)) {
+    let host = "";
+    try { host = new URL(given).hostname; } catch (e) { host = ""; }
+    if (!isLoopbackHost(host)) url = given;
+    else if (!isLoopbackHost(location.hostname)) url = location.origin + "/";
   }
-  return "";
+  if (!url) {
+    const scheme = info.tls ? "https" : "http";
+    const port = info.port || location.port || 7717;
+    const ip = lanAddress();
+    if (ip) url = scheme + "://" + ip + ":" + port + "/";
+    else if (!isLoopbackHost(location.hostname)) url = location.origin + "/";
+  }
+  if (!url) return "";
+  return withPairParams(url);
 }
 
 function isPhone() {
@@ -670,18 +688,34 @@ function renderPairing() {
     }
     $("qr-url-text").textContent = url;
   }
+  const hint = $("qr-hint");
+  if (hint) {
+    hint.textContent = "Scan with your phone camera, or open the link on the phone. The link carries the pairing token, so treat it like a password." +
+      (state.info && state.info.tls ? " On first open Chrome warns about the self-signed certificate: tap Advanced → Proceed." : "");
+  }
 }
 
 // --- pairing state --------------------------------------------------------
+function updatePill() {
+  const pill = $("conn-pill");
+  if (!state.paired) {
+    pill.textContent = "not paired";
+    pill.className = "pill bad";
+    pill.title = "";
+    return;
+  }
+  pill.textContent = state.sse ? "paired · live" : "paired";
+  pill.className = "pill ok";
+  pill.title = state.sse ? "live events over SSE" : "polling events";
+}
+
 function setPaired(paired) {
   state.paired = paired;
   $("pair-card").hidden = paired;
   $("send-card").hidden = !paired;
   $("transfers-card").hidden = !paired;
   $("events-card").hidden = !paired;
-  const pill = $("conn-pill");
-  pill.textContent = paired ? "paired" : "not paired";
-  pill.className = "pill " + (paired ? "ok" : "bad");
+  updatePill();
   if (paired) renderPairing();
   else $("phone-card").hidden = true;
 }
@@ -705,7 +739,8 @@ async function loadInfo() {
       " · TLS " + (i.tls ? "on" : "off");
     $("pair-hint").innerHTML =
       "Enter the " + esc(i.pin_length || 6) + "-digit PIN shown by <code>bdrop serve</code> on " +
-      esc(i.device || "this computer") + ", or open the QR link from the daemon.";
+      esc(i.device || "this computer") + ", or open the QR link from the daemon." +
+      (i.tls ? ' <span class="muted">Self-signed TLS: accept the certificate warning once.</span>' : "");
     if (state.paired) renderPairing();
   } catch (e) {
     $("conn-pill").textContent = "offline";
@@ -775,9 +810,24 @@ function renderTransfers() {
   ul.querySelectorAll("[data-reject]").forEach((b) => b.addEventListener("click", () => act(b.dataset.reject, "reject")));
 }
 
+function showTransfersError(msg) {
+  const el = $("transfers-error");
+  if (!el) return;
+  el.textContent = msg || "";
+  el.hidden = !msg;
+}
+
 async function act(id, what) {
-  const r = await api("/api/" + what + "/" + encodeURIComponent(id), { method: "POST" });
-  if (r.status === 401) { onUnauthorized(); return; }
+  showTransfersError("");
+  try {
+    const r = await api("/api/" + what + "/" + encodeURIComponent(id), { method: "POST" });
+    if (r.status === 401) { onUnauthorized(); return; }
+    if (r.status !== 200) {
+      showTransfersError("Could not " + what + " " + id + ": " + ((r.json && r.json.message) || ("HTTP " + r.status)));
+    }
+  } catch (e) {
+    showTransfersError("Could not " + what + " " + id + ": " + (e && e.message ? e.message : e));
+  }
   await refreshTransfers();
 }
 
@@ -833,9 +883,10 @@ function handleEventsPayload(obj) {
   if (!obj) return;
   if (Array.isArray(obj)) { obj.forEach(handleEvent); return; }
   if (Array.isArray(obj.events)) {
-    if (typeof obj.latest === "number" && obj.latest < state.eventsSince) state.eventsSince = 0;
+    const restarted = typeof obj.latest === "number" && obj.latest < state.eventsSince;
+    if (restarted) state.eventsSince = 0;
     obj.events.forEach(handleEvent);
-    if (typeof obj.next === "number" && obj.next > state.eventsSince) state.eventsSince = obj.next;
+    if (!restarted && typeof obj.next === "number" && obj.next > state.eventsSince) state.eventsSince = obj.next;
     return;
   }
   handleEvent(obj);
@@ -868,13 +919,24 @@ async function readSseStream(body) {
       let val = c < 0 ? "" : line.slice(c + 1);
       if (val.startsWith(" ")) val = val.slice(1);
       if (field === "data") dataLines.push(val);
-      else if (field === "id" && /^\d+$/.test(val)) {
+      else if (field === "retry" && /^\d+$/.test(val)) {
+        const ms = parseInt(val, 10);
+        if (ms >= 200 && ms <= 10000) state.sseRetryMs = ms;
+      } else if (field === "id" && /^\d+$/.test(val)) {
         const n = parseInt(val, 10);
         if (n > state.eventsSince) state.eventsSince = n;
       }
     }
   }
   flushSseData(dataLines);
+}
+
+async function reconcileEvents() {
+  try {
+    const r = await api("/api/events?since=" + state.eventsSince);
+    if (r.status === 401) { onUnauthorized(); return; }
+    if (r.status === 200 && r.json) handleEventsPayload(r.json);
+  } catch (e) { /* next SSE reconnect retries */ }
 }
 
 async function eventsLoop() {
@@ -890,11 +952,21 @@ async function eventsLoop() {
       if (resp.status === 401) { onUnauthorized(); await sleep(1200); continue; }
       const ct = (resp.headers.get("content-type") || "").toLowerCase();
       if (resp.ok && ct.indexOf("text/event-stream") >= 0 && resp.body && resp.body.getReader) {
-        state.sse = true;
+        if (!state.sse) { state.sse = true; updatePill(); }
+        const before = state.eventsSince;
         await readSseStream(resp.body);
-        await sleep(700);
+        if (state.eventsSince === before) {
+          state.sseEmpty++;
+          if (state.sseEmpty >= 5) {
+            state.sseEmpty = 0;
+            await reconcileEvents();
+          }
+        } else {
+          state.sseEmpty = 0;
+        }
+        await sleep(state.sseRetryMs);
       } else if (resp.ok) {
-        state.sse = false;
+        if (state.sse) { state.sse = false; updatePill(); }
         const json = await resp.json().catch(() => null);
         handleEventsPayload(json);
         await sleep(1000);
@@ -1108,6 +1180,7 @@ async function runUpload(item) {
       item.frac = 0.4;
       setItemState(item, "waiting for the receiver to accept…");
       updateItemProgress(item);
+      scheduleRefresh();
       const deadline = Date.now() + 10 * 60 * 1000;
       for (;;) {
         if (signal.aborted) throw abortError();
@@ -1248,6 +1321,10 @@ function wire() {
 
   const dz = $("dropzone");
   const input = $("file-input");
+  if (isPhone() || (window.matchMedia && matchMedia("(pointer: coarse)").matches)) {
+    $("dz-title").textContent = "Tap to choose files";
+    $("dz-or").hidden = true;
+  }
   input.addEventListener("change", () => {
     enqueueFiles(Array.from(input.files || []));
     input.value = "";
