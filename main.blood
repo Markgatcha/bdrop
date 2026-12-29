@@ -456,51 +456,62 @@ fn mdns_advertise_loop(ip: [u8; 4], port: u16, device: str) needs { Ws2, std.sys
 }
 
 /// Watches for the one-shot receive to finish (or Ctrl+C) using a console
-/// signal watcher; returns 0 on completion or interrupt.
-fn receive_watch_signal(state_dir: str, before: Vec<str>, once: bool, move w: std.sys.SignalWatcher) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals } {
+/// signal watcher. Returns true when a transfer completed or Ctrl+C arrived,
+/// false when the task was cancelled (the server stopped).
+fn receive_watch_signal(state_dir: str, before: Vec<str>, once: bool, move w: std.sys.SignalWatcher) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } {
     let got_transfer: bool = false
     let interrupted: bool = false
-    while !got_transfer && !interrupted {
-        if once {
-            let done = receive_once_completed(before, load_store(state_dir))
-            if done is .Some(t) {
-                std.sys.Stdio.write_out(format_received(t)) catch { std.sys.IoError { .. } => () }
-                got_transfer = true
+    let cancelled: bool = false
+    while !got_transfer && !interrupted && !cancelled {
+        if std.tasks.scope_cancelled() {
+            cancelled = true
+        } else {
+            if once {
+                let done = receive_once_completed(before, load_store(state_dir))
+                if done is .Some(t) {
+                    std.sys.Stdio.write_out(format_received(t)) catch { std.sys.IoError { .. } => () }
+                    got_transfer = true
+                }
             }
-        }
-        if !got_transfer {
-            let sig = std.sys.Signals.wait(w, .Some(100_000_000u64)) catch { std.sys.IoError { .. } => .None }
-            if sig is .Some(_) {
-                std.sys.Stdio.eprintln("bdrop: interrupted; exiting")
-                interrupted = true
+            if !got_transfer {
+                let sig = std.sys.Signals.wait(w, .Some(100_000_000u64)) catch { std.sys.IoError { .. } => .None }
+                if sig is .Some(_) {
+                    std.sys.Stdio.eprintln("bdrop: interrupted; exiting")
+                    interrupted = true
+                }
             }
         }
     }
     std.sys.Signals.close(move w) catch { std.sys.IoError { .. } => () }
-    0
+    got_transfer || interrupted
 }
 
 /// Fallback watcher when no signal watcher could be opened: polls the store
 /// every 100 ms (Ctrl+C uses the default process termination).
-fn receive_watch_sleep(state_dir: str, before: Vec<str>, once: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+fn receive_watch_sleep(state_dir: str, before: Vec<str>, once: bool) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let done_flag: bool = false
-    while !done_flag {
-        if once {
-            let done = receive_once_completed(before, load_store(state_dir))
-            if done is .Some(t) {
-                std.sys.Stdio.write_out(format_received(t)) catch { std.sys.IoError { .. } => () }
-                done_flag = true
+    let cancelled: bool = false
+    while !done_flag && !cancelled {
+        if std.tasks.scope_cancelled() {
+            cancelled = true
+        } else {
+            if once {
+                let done = receive_once_completed(before, load_store(state_dir))
+                if done is .Some(t) {
+                    std.sys.Stdio.write_out(format_received(t)) catch { std.sys.IoError { .. } => () }
+                    done_flag = true
+                }
+            }
+            if !done_flag {
+                std.sys.Clock.sleep(std.time.millis(100))
             }
         }
-        if !done_flag {
-            std.sys.Clock.sleep(std.time.millis(100))
-        }
     }
-    0
+    done_flag
 }
 
-/// Waits until a new transfer completes (`once`) or Ctrl+C arrives; returns 0.
-fn receive_watch(state_dir: str, before: Vec<str>, once: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals } {
+/// Waits until a new transfer completes (`once`) or Ctrl+C arrives.
+fn receive_watch(state_dir: str, before: Vec<str>, once: bool) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } {
     let w_opt: Option<std.sys.SignalWatcher> = try { .Some(std.sys.Signals.open([std.sys.Signal.Int])?) } catch { std.sys.IoError { .. } => .None }
     match move w_opt {
         .Some(w) => receive_watch_signal(state_dir, before, once, move w),
@@ -508,26 +519,36 @@ fn receive_watch(state_dir: str, before: Vec<str>, once: bool) -> u8 needs { std
     }
 }
 
-/// Runs the receive server in a forked task while the main thread watches for
-/// completion / Ctrl+C, then exits the process with the watcher's code.
-fn run_receive_loop(cfg: ServerConfig, mdns_on: bool, ip: [u8; 4], state_dir: str, once: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.os.Libc, std.tasks.Tasks, Ws2 } {
+/// Forked watcher for `receive`: exits the process with status 0 when a
+/// transfer completes (`once`) or Ctrl+C arrives; returns quietly when the
+/// task is cancelled because the server stopped.
+fn receive_watch_exit(state_dir: str, before: Vec<str>, once: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.os.Libc, std.tasks.Tasks } {
+    let finished = receive_watch(state_dir, before, once)
+    if finished {
+        std.os.exit(0)
+    }
+}
+
+/// Runs the receive server on the main thread while a forked watcher waits for
+/// completion / Ctrl+C and exits the process with status 0. If the server
+/// returns first (bind/TLS error), the watcher is cancelled and its code is
+/// returned.
+fn run_receive_loop(move cfg: ServerConfig, mdns_on: bool, ip: [u8; 4], state_dir: str, once: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, Ws2 } {
     let before: Vec<str> = if once { completed_ids(load_store(state_dir)) } else { [] }
     let port: u16 = cfg.port
     let device: str = cfg.device.clone()
     scope {
-        let srv = fork { serve_http(cfg.clone()) }
+        let watcher = fork { receive_watch_exit(state_dir, before, once) }
         if mdns_on {
             let adv = fork { mdns_advertise_loop(ip, port, device) }
-            let code = receive_watch(state_dir, before, once)
-            std.tasks.Task.cancel(move srv)
+            let code = serve_http(move cfg)
+            std.tasks.Task.cancel(move watcher)
             std.tasks.Task.cancel(move adv)
-            std.os.exit(code)
-            0u8
+            code
         } else {
-            let code = receive_watch(state_dir, before, once)
-            std.tasks.Task.cancel(move srv)
-            std.os.exit(code)
-            0u8
+            let code = serve_http(move cfg)
+            std.tasks.Task.cancel(move watcher)
+            code
         }
     }
 }
@@ -606,7 +627,7 @@ fn run_server(opts: ServeOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         std.sys.Stdio.eprintln("  waiting for incoming transfers (Ctrl+C to stop)")
     }
     if once || show_qr {
-        return run_receive_loop(cfg, mdns_on, ip, state_dir, once)
+        return run_receive_loop(move cfg, mdns_on, ip, state_dir, once)
     }
     if mdns_on {
         scope {
