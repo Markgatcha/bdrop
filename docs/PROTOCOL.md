@@ -726,9 +726,39 @@ over multiple streams/connections; nothing in the wire contract changes.
   (`http://` by default, `https://` when `tls` is true); `qr_matrix` / `qr_svg` /
   `qr_png` / `qr_terminal` render it (byte mode, ECC M, versions 1-10, up to
   213 bytes).
+- `bdrop serve` (and `bdrop receive`) advertise `_bdrop._tcp.local` as
+  `bdrop-<device>` (`<device>.local`, TXT `v=1 name=<device>`, port from
+  `--port`) while the server runs; `--no-mdns` turns advertising off.
+- `bdrop discover [--timeout ms] [--qr]` browses `_bdrop._tcp.local` and prints
+  each peer's name, host, port, ip and TXT; `--qr` also prints the local
+  pairing URL (`<state>/pairing.json` + `local_ipv4()` + `qr_payload`) and its
+  terminal QR.
 - Firewall: inbound TCP 7717 (and UDP 5353 for peer discovery) must be allowed
   on the active network profile; the daemon must bind `0.0.0.0` (S1) for a
   phone to reach it.
+
+### 6.2 CLI commands (S6)
+
+| Command | Flags | Behaviour |
+|---|---|---|
+| `bdrop serve` | `--port 7717`, `--host 0.0.0.0`, `--dir <receive dir>`, `--state <state dir>`, `--web <web dir>`, `--device <name>`, `--manual-accept`, `--no-tls`, `--no-mdns` | Runs the daemon (TLS 1.3 by default) and advertises `_bdrop._tcp.local` over mDNS unless `--no-mdns` (or no LAN IPv4 address is available). |
+| `bdrop receive` | same flags as `serve` plus `--once` | Runs the same server, prints the pairing URL and a terminal QR at startup, and with `--once` exits `0` after the first transfer that reaches `complete` (transfers already complete when it started do not count). Ctrl+C closes the signal watcher and exits `0`. |
+| `bdrop discover` | `--timeout ms` (default `2000`), `--qr`, `--state <state dir>`, `--port 7717`, `--no-tls` | Browses `_bdrop._tcp.local` for `--timeout` ms and prints `peers: N` plus one line per peer (`name`, `host`, `port`, `ip`, `txt`). With `--qr`, also prints `pairing URL: <url>` and the terminal QR for the local daemon's pairing URL (`https://<lan-ip>:<port>/?t=<token>`, or `http://` with `--no-tls`); exits `1` when `<state>/pairing.json` is missing. |
+| `bdrop send` | `<file> <host:port> [--token <t>] [--name <n>] [--sender <n>] [--streams N] [--state <dir>]` | Sends one file (see README). |
+| `bdrop info` | `[host:port] [--state <dir>]` | Local pairing summary or remote `GET /api/info`. |
+
+- `bdrop discover` prints peers as
+  `  <name>  host=<host>  port=<port>  ip=<ip>  txt=<txt>` (or
+  `  (no peers found)` when the browse times out with no answers).
+- `bdrop receive --once` prints
+  `received <name> (<size> bytes) -> <path>` plus the transfer id and BLAKE3
+  digest when the transfer completes.
+- Store: `<state_dir>/transfers.json` is replaced atomically on every state
+  change (`std.sys.Fs.write_atomic`: exclusive sibling temp file + rename), so
+  a crash mid-write leaves the previous snapshot intact; `load_store` treats a
+  missing, malformed or foreign-version snapshot as an empty table.
+- Exit codes: `0` success (including clean Ctrl+C on `receive`), `1`
+  transfer/IO error, `2` usage error.
 
 ## 7. Error codes
 
@@ -789,7 +819,7 @@ and the server answers `400 unsupported_protocol` for other values.
 | S1 Transport | TLS 1.3 + HTTP/2 listener, SSE/WebSocket `/api/events`, `Range` downloads, `tls: true` + `fingerprint` in `/api/info`. |
 | S2 Transfer engine | Parallel chunk streams, pipelining, backpressure; same endpoints and acks. |
 | S3 Compression | **Landed:** `compression: "zstd"` per-chunk frames and `"jxl"` lossless JPEG recompression wired end to end (`--compress auto\|zstd\|jxl\|none`, manifest validation, sender/receiver); `hash`/`original_size` keep covering the original bytes (3.7). |
-| S4 Discovery & pairing | **Landed:** mDNS `_bdrop._tcp.local` announce/browse, QR encoder + SVG/PNG/terminal renderers, `http(s)://` pairing URL (`qr_payload` takes `tls` and optional `fp`), PIN rotation/expiry. Open: `bdrop discover` CLI wiring (S6); `/api/info` `pairing_url` does not carry `fp` yet. |
+| S4 Discovery & pairing | **Landed:** mDNS `_bdrop._tcp.local` announce/browse, QR encoder + SVG/PNG/terminal renderers, `http(s)://` pairing URL (`qr_payload` takes `tls` and optional `fp`), PIN rotation/expiry. Open: `/api/info` `pairing_url` does not carry `fp` yet. |
 | S5 Web UI | Richer UI over the same API; QR pairing link. |
-| S6 CLI & store | `bdrop receive`, `bdrop discover`, journaled history. |
+| S6 CLI & store | **Landed:** `bdrop discover` (mDNS browse, `--qr` pairing URL + terminal QR), `bdrop receive` (one-shot `--once` server with QR and clean Ctrl+C), `bdrop serve` mDNS advertising (`--no-mdns`), atomic `transfers.json` snapshot. |
 | S7 Bench & tests | Harness and results; no protocol change. |

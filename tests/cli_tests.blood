@@ -1,0 +1,236 @@
+namespace bdrop
+
+// S6 CLI tests: serve/receive/discover argument parsing, discover output
+// formatting, the mDNS service record, receive-once completion state and the
+// atomic transfer store.
+
+fn cli_serve_err(args: Vec<str>, is_receive: bool) -> str {
+    let msg: str = ""
+    let ok: bool = try {
+        let _ = parse_serve_args(args, is_receive)?
+        true
+    } catch {
+        Error { message } => { msg = message.clone(); false }
+    }
+    if ok { "" } else { msg }
+}
+
+fn cli_discover_err(args: Vec<str>) -> str {
+    let msg: str = ""
+    let ok: bool = try {
+        let _ = parse_discover_args(args)?
+        true
+    } catch {
+        Error { message } => { msg = message.clone(); false }
+    }
+    if ok { "" } else { msg }
+}
+
+fn cli_transfer(id: str, status: str, name: str, size: u64) -> Transfer {
+    let data: Vec<u8> = []
+    let i: u64 = 0
+    while i < size {
+        data.push((i % 251).to_u8())
+        i += 1
+    }
+    let m = build_manifest(name, data[0..data.len()], "tester", 1)
+    let t = new_transfer(id, m, "tok", 1, "in")
+    t.status = status.clone()
+    t.path = "/recv/${name}"
+    t
+}
+
+test "cli: parse_serve_args defaults, flags and errors" {
+    let d = parse_serve_args([], false) catch { Error { .. } => ServeOptions { port: 0u16, host: "", receive_dir: "", state_dir: "", web_dir: "", device: "", auto_accept: false, tls: false, mdns: false, once: true, qr: true } }
+    assert d.port == 7717u16
+    assert d.host == "0.0.0.0"
+    assert d.receive_dir == "" && d.state_dir == "" && d.web_dir == "" && d.device == ""
+    assert d.auto_accept && d.tls && d.mdns && !d.once && !d.qr
+
+    let full = parse_serve_args(["--port", "17761", "--host", "127.0.0.1", "--dir", "/recv", "--state", "/state", "--web", "/web", "--device", "dev", "--manual-accept", "--no-tls", "--no-mdns"], false) catch { Error { .. } => d }
+    assert full.port == 17761u16
+    assert full.host == "127.0.0.1"
+    assert full.receive_dir == "/recv"
+    assert full.state_dir == "/state"
+    assert full.web_dir == "/web"
+    assert full.device == "dev"
+    assert !full.auto_accept && !full.tls && !full.mdns && !full.once && !full.qr
+
+    let recv = parse_serve_args(["--once", "--port", "17762"], true) catch { Error { .. } => d }
+    assert recv.once && recv.qr
+    assert recv.port == 17762u16
+    let recv_plain = parse_serve_args([], true) catch { Error { .. } => d }
+    assert !recv_plain.once && recv_plain.qr
+
+    assert cli_serve_err(["--once"], false).contains("unknown option '--once'")
+    assert cli_serve_err(["--port", "0"], false).contains("--port must be 1..65535")
+    assert cli_serve_err(["--port", "70000"], false).contains("--port must be 1..65535")
+    assert cli_serve_err(["--port", "abc"], false).contains("invalid value for --port")
+    assert cli_serve_err(["--port"], false).contains("--port needs a value")
+    assert cli_serve_err(["--host", "not-an-ip"], false).contains("--host must be an IPv4 address")
+    assert cli_serve_err(["--bogus"], false).contains("unknown option '--bogus'")
+    assert cli_serve_err(["file.bin"], false).contains("unexpected argument 'file.bin'")
+    assert cli_serve_err(["--state"], true).contains("--state needs a value")
+}
+
+test "cli: parse_discover_args defaults, flags and errors" {
+    let d = parse_discover_args([]) catch { Error { .. } => DiscoverOptions { timeout_ms: 0u64, qr: true, state_dir: "x", port: 0u16, tls: false } }
+    assert d.timeout_ms == 2000u64
+    assert !d.qr
+    assert d.state_dir == ""
+    assert d.port == 7717u16
+    assert d.tls
+
+    let full = parse_discover_args(["--timeout", "500", "--qr", "--state", "/s", "--port", "17761", "--no-tls"]) catch { Error { .. } => d }
+    assert full.timeout_ms == 500u64
+    assert full.qr
+    assert full.state_dir == "/s"
+    assert full.port == 17761u16
+    assert !full.tls
+
+    assert cli_discover_err(["--timeout"]).contains("--timeout needs a value")
+    assert cli_discover_err(["--timeout", "abc"]).contains("invalid value for --timeout")
+    assert cli_discover_err(["--port", "0"]).contains("--port must be 1..65535")
+    assert cli_discover_err(["--port", "99999"]).contains("--port must be 1..65535")
+    assert cli_discover_err(["--state"]).contains("--state needs a directory")
+    assert cli_discover_err(["--bogus"]).contains("unknown option '--bogus'")
+    assert cli_discover_err(["peer"]).contains("unexpected argument 'peer'")
+}
+
+test "cli: discover output formatting" {
+    let p1 = MdnsPeer { name: "bdrop-marks-laptop", host: "marks-laptop.local", port: 7717u16, ip: "192.168.1.153", txt: "v=1 name=Marks-laptop" }
+    let p2 = MdnsPeer { name: "bdrop-pi", host: "pi.local", port: 7718u16, ip: "192.168.1.40", txt: "v=1" }
+    assert format_peer(p1) == "  bdrop-marks-laptop  host=marks-laptop.local  port=7717  ip=192.168.1.153  txt=v=1 name=Marks-laptop"
+    assert format_peers([]) == "peers: 0\n  (no peers found)\n"
+    let two = format_peers([p1.clone(), p2.clone()])
+    assert two == "peers: 2\n  bdrop-marks-laptop  host=marks-laptop.local  port=7717  ip=192.168.1.153  txt=v=1 name=Marks-laptop\n  bdrop-pi  host=pi.local  port=7718  ip=192.168.1.40  txt=v=1\n"
+
+    let url = "https://192.168.1.153:7717/?t=0123456789abcdef0123456789abcdef"
+    let block = format_qr_block(url)
+    assert block.starts_with("pairing URL: https://192.168.1.153:7717/?t=0123456789abcdef0123456789abcdef\n")
+    assert block.contains("\x1b[30;47m")
+    assert block.ends_with("\x1b[0m\n")
+    let qr = qr_terminal(url) ?? ""
+    assert block == "pairing URL: ${url}\n${qr}\n"
+
+    let long_url: str = "https://192.168.1.153:7717/?t="
+    let k: u64 = 0
+    while k < 220u64 {
+        std.text.push(mut long_url, "a")
+        k += 1
+    }
+    let long_block = format_qr_block(long_url)
+    assert long_block.contains("(QR unavailable: URL too long)")
+    assert !long_block.contains("\x1b[30;47m")
+}
+
+test "cli: mdns service record for the daemon" {
+    assert ascii_lowercase("Marks-Laptop 2") == "marks-laptop 2"
+    let svc = mdns_service_for("Marks-laptop", [192u8, 168u8, 1u8, 153u8], 7717u16)
+    assert svc.instance == "bdrop-marks-laptop"
+    assert svc.host == "marks-laptop.local"
+    assert svc.port == 7717u16
+    assert svc.ip[0] == 192u8 && svc.ip[3] == 153u8
+    assert svc.txt == "v=1 name=Marks-laptop"
+    assert svc.ttl == 120u32
+
+    let pkt = mdns_announcement(svc)
+    let peers = parse_mdns_peers(pkt[0..pkt.len()], SERVICE_TYPE)
+    assert peers.len() == 1u64
+    assert peers[0].name == "bdrop-marks-laptop"
+    assert peers[0].host == "marks-laptop.local"
+    assert peers[0].port == 7717u16
+    assert peers[0].ip == "192.168.1.153"
+    assert peers[0].txt == "v=1 name=Marks-laptop"
+}
+
+test "cli: receive-once completion state" {
+    let pending = cli_transfer("1111111111111111", STATUS_PENDING, "p.bin", 8)
+    let complete = cli_transfer("2222222222222222", STATUS_COMPLETE, "done.bin", 12)
+    let failed = cli_transfer("3333333333333333", STATUS_FAILED, "bad.bin", 9)
+    let receiving = cli_transfer("4444444444444444", STATUS_RECEIVING, "mid.bin", 7)
+    let rejected = cli_transfer("5555555555555555", STATUS_REJECTED, "no.bin", 6)
+
+    assert completed_ids([]).len() == 0u64
+    let ids = completed_ids([pending.clone(), complete.clone(), failed.clone()])
+    assert ids.len() == 1u64 && ids[0] == "2222222222222222"
+
+    assert receive_once_completed([], [pending.clone(), receiving.clone(), failed.clone(), rejected.clone()]) is .None
+    let first = receive_once_completed([], [pending.clone(), complete.clone()])
+    if first is .Some(t) {
+        assert t.id == "2222222222222222"
+        assert t.manifest.name == "done.bin"
+    } else {
+        assert false
+    }
+    // A transfer that was already complete when receive --once started does not
+    // end the wait; a newly completed one does.
+    assert receive_once_completed(["2222222222222222"], [pending.clone(), complete.clone()]) is .None
+    let next = cli_transfer("6666666666666666", STATUS_COMPLETE, "next.bin", 5)
+    let second = receive_once_completed(["2222222222222222"], [pending.clone(), complete.clone(), next.clone()])
+    if second is .Some(t) {
+        assert t.id == "6666666666666666"
+    } else {
+        assert false
+    }
+
+    let summary = format_received(complete.clone())
+    assert summary.contains("received done.bin (12 bytes) -> /recv/done.bin")
+    assert summary.contains("id:     2222222222222222")
+    assert summary.contains("blake3: ${complete.manifest.hash}")
+}
+
+test "store: save_store is atomic and load_store round-trips" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new() catch { std.sys.IoError { .. } => { assert false; return } }
+        defer { t.close() catch { std.sys.IoError { .. } => () } }
+        let dir = t.path()
+        let a = cli_transfer("aaaaaaaaaaaaaaaa", STATUS_COMPLETE, "a.bin", 10)
+        let b = cli_transfer("bbbbbbbbbbbbbbbb", STATUS_RECEIVING, "b.bin", 20)
+
+        save_store(dir, [a.clone()])
+        let l1 = load_store(dir)
+        assert l1.len() == 1u64
+        assert l1[0].id == "aaaaaaaaaaaaaaaa"
+        assert l1[0].status == STATUS_COMPLETE
+        assert l1[0].manifest.name == "a.bin"
+
+        save_store(dir, [a.clone(), b.clone()])
+        let l2 = load_store(dir)
+        assert l2.len() == 2u64
+        assert l2[1].id == "bbbbbbbbbbbbbbbb"
+        assert l2[1].status == STATUS_RECEIVING
+
+        // The atomic write leaves only the snapshot behind (no temp files).
+        let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
+        assert entries.len() == 1u64
+        assert entries[0].name == "transfers.json"
+
+        // A crash-truncated snapshot loads as empty; the next save repairs it.
+        std.sys.write_text(store_path(dir), "{\"protocol\":1,\"transfers\":[") catch { std.sys.IoError { .. } => assert false }
+        assert load_store(dir).len() == 0u64
+        save_store(dir, [b.clone()])
+        let l3 = load_store(dir)
+        assert l3.len() == 1u64
+        assert l3[0].id == "bbbbbbbbbbbbbbbb"
+
+        // A foreign protocol version is ignored.
+        std.sys.write_text(store_path(dir), "{\"protocol\":99,\"transfers\":[]}") catch { std.sys.IoError { .. } => assert false }
+        assert load_store(dir).len() == 0u64
+    }
+}
+
+test "store: save_store round-trips on the in-memory fs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/state") catch { std.sys.IoError { .. } => assert false }
+        let a = cli_transfer("0123456789abcdef", STATUS_COMPLETE, "m.bin", 5)
+        save_store("/state", [a.clone()])
+        let l = load_store("/state")
+        assert l.len() == 1u64
+        assert l[0].id == "0123456789abcdef"
+        assert l[0].manifest.name == "m.bin"
+        let entries = std.sys.Fs.list("/state") catch { std.sys.IoError { .. } => [] }
+        assert entries.len() == 1u64
+        assert entries[0].name == "transfers.json"
+    }
+}

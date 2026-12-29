@@ -1,7 +1,34 @@
 namespace bdrop
 
 fn usage_text() -> str {
-    "bdrop ${VERSION} - hyper-fast file & image transfer (protocol ${PROTOCOL_VERSION})\n\nusage:\n  bdrop serve [--port 7717] [--host 0.0.0.0] [--dir <receive dir>] [--state <state dir>] [--web <web dir>] [--device <name>] [--manual-accept] [--no-tls]\n  bdrop send <file> <host:port> [--token <pairing token>] [--name <display name>] [--sender <device name>] [--streams N] [--compress auto|zstd|jxl|none]\n  bdrop info [host:port]\n  bdrop receive [host:port]      (stub in the v0.1.0 skeleton; S6)\n  bdrop discover                 (stub in the v0.1.0 skeleton; S4)\n  bdrop --version\n  bdrop --help\n\nUploads require the pairing token printed by `bdrop serve` (or `bdrop info`):\npass --token, set BDROP_TOKEN, or run `bdrop send` on the daemon machine (it\nreads <state dir>/pairing.json). The pairing PIN works as a token too.\n\nCompression: --compress auto (default) sends JPEGs as JPEG XL when the JXL is\nstrictly smaller and decodes back bit-exact, and everything else raw; zstd\ncompresses every chunk as its own zstd frame; jxl forces JPEG XL (falling back\nto raw when not possible); none sends the file bytes unchanged.\n\nexit codes: 0 success, 1 transfer/IO error, 2 usage error\n"
+    "bdrop ${VERSION} - hyper-fast file & image transfer (protocol ${PROTOCOL_VERSION})
+
+usage:
+  bdrop serve [--port 7717] [--host 0.0.0.0] [--dir <receive dir>] [--state <state dir>] [--web <web dir>] [--device <name>] [--manual-accept] [--no-tls] [--no-mdns]
+  bdrop receive [--port 7717] [--host 0.0.0.0] [--dir <receive dir>] [--state <state dir>] [--web <web dir>] [--device <name>] [--manual-accept] [--no-tls] [--no-mdns] [--once]
+  bdrop send <file> <host:port> [--token <pairing token>] [--name <display name>] [--sender <device name>] [--streams N] [--compress auto|zstd|jxl|none]
+  bdrop info [host:port]
+  bdrop discover [--timeout ms] [--qr] [--state <state dir>] [--port 7717] [--no-tls]
+  bdrop --version
+  bdrop --help
+
+`serve` runs the daemon and advertises _bdrop._tcp.local over mDNS (--no-mdns
+turns that off). `receive` runs the same server, prints the pairing URL and a
+terminal QR, and with --once exits 0 after the first completed transfer.
+`discover` browses mDNS for peers; --qr also prints the local pairing URL and
+QR from <state dir>/pairing.json.
+
+Uploads require the pairing token printed by `bdrop serve` (or `bdrop info`):
+pass --token, set BDROP_TOKEN, or run `bdrop send` on the daemon machine (it
+reads <state dir>/pairing.json). The pairing PIN works as a token too.
+
+Compression: --compress auto (default) sends JPEGs as JPEG XL when the JXL is
+strictly smaller and decodes back bit-exact, and everything else raw; zstd
+compresses every chunk as its own zstd frame; jxl forces JPEG XL (falling back
+to raw when not possible); none sends the file bytes unchanged.
+
+exit codes: 0 success, 1 transfer/IO error, 2 usage error
+"
 }
 
 fn basename(path: str) -> str {
@@ -57,6 +84,268 @@ fn parse_u64_flag(s: str, flag: str) -> u64 fails { Error } {
         std.Malformed { .. } => fail Error { message: "invalid value for ${flag}: '${s}'" },
         std.Overflow { .. } => fail Error { message: "invalid value for ${flag}: '${s}'" },
     }
+}
+
+/// Parsed options for `bdrop serve` and `bdrop receive` (the same server path;
+/// `receive` adds `--once` and prints the pairing QR).
+pub struct ServeOptions {
+    pub port: u16,
+    pub host: str,
+    pub receive_dir: str,
+    pub state_dir: str,
+    pub web_dir: str,
+    pub device: str,
+    pub auto_accept: bool,
+    pub tls: bool,
+    pub mdns: bool,
+    pub once: bool,
+    pub qr: bool,
+}
+
+/// Parses `serve` / `receive` flags. Pure: empty dir/device fields mean
+/// "resolve the default" in `run_server`.
+pub fn parse_serve_args(args: Vec<str>, is_receive: bool) -> ServeOptions fails { Error } {
+    let port: u64 = DEFAULT_PORT.to_u64()
+    let host: str = "0.0.0.0"
+    let receive_dir: str = ""
+    let state_dir: str = ""
+    let web_dir: str = ""
+    let device: str = ""
+    let auto_accept: bool = true
+    let tls: bool = true
+    let mdns: bool = true
+    let once: bool = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--port" {
+            if i + 1 >= args.len() {
+                fail Error { message: "--port needs a value" }
+            }
+            port = parse_u64_flag(args[i + 1], "--port")?
+            i += 2
+        } else if a == "--host" {
+            if i + 1 >= args.len() {
+                fail Error { message: "--host needs a value" }
+            }
+            host = args[i + 1].clone()
+            i += 2
+        } else if a == "--dir" {
+            if i + 1 >= args.len() {
+                fail Error { message: "--dir needs a value" }
+            }
+            receive_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--state" {
+            if i + 1 >= args.len() {
+                fail Error { message: "--state needs a value" }
+            }
+            state_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--web" {
+            if i + 1 >= args.len() {
+                fail Error { message: "--web needs a value" }
+            }
+            web_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--device" {
+            if i + 1 >= args.len() {
+                fail Error { message: "--device needs a value" }
+            }
+            device = args[i + 1].clone()
+            i += 2
+        } else if a == "--manual-accept" {
+            auto_accept = false
+            i += 1
+        } else if a == "--no-tls" {
+            tls = false
+            i += 1
+        } else if a == "--no-mdns" {
+            mdns = false
+            i += 1
+        } else if a == "--once" && is_receive {
+            once = true
+            i += 1
+        } else if a.starts_with("--") {
+            fail Error { message: "unknown option '${a}'" }
+        } else {
+            fail Error { message: "unexpected argument '${a}'" }
+        }
+    }
+    if port == 0 || port > 65535 {
+        fail Error { message: "--port must be 1..65535" }
+    }
+    if parse_ipv4(host) is .None {
+        fail Error { message: "--host must be an IPv4 address (e.g. 127.0.0.1 or 0.0.0.0)" }
+    }
+    ServeOptions {
+        port: port.to_u16(),
+        host,
+        receive_dir,
+        state_dir,
+        web_dir,
+        device,
+        auto_accept,
+        tls,
+        mdns,
+        once,
+        qr: is_receive,
+    }
+}
+
+/// Parsed options for `bdrop discover`.
+pub struct DiscoverOptions {
+    pub timeout_ms: u64,
+    pub qr: bool,
+    pub state_dir: str,
+    pub port: u16,
+    pub tls: bool,
+}
+
+/// Parses `discover` flags: `--timeout ms` (default 2000), `--qr`,
+/// `--state <dir>`, `--port <port>` (default 7717) and `--no-tls`.
+pub fn parse_discover_args(args: Vec<str>) -> DiscoverOptions fails { Error } {
+    let timeout_ms: u64 = 2000u64
+    let qr: bool = false
+    let state_dir: str = ""
+    let port: u64 = DEFAULT_PORT.to_u64()
+    let tls: bool = true
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--timeout" {
+            if i + 1 >= args.len() {
+                fail Error { message: "--timeout needs a value (milliseconds)" }
+            }
+            timeout_ms = parse_u64_flag(args[i + 1], "--timeout")?
+            i += 2
+        } else if a == "--qr" {
+            qr = true
+            i += 1
+        } else if a == "--state" {
+            if i + 1 >= args.len() {
+                fail Error { message: "--state needs a directory" }
+            }
+            state_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--port" {
+            if i + 1 >= args.len() {
+                fail Error { message: "--port needs a value" }
+            }
+            port = parse_u64_flag(args[i + 1], "--port")?
+            i += 2
+        } else if a == "--no-tls" {
+            tls = false
+            i += 1
+        } else if a.starts_with("--") {
+            fail Error { message: "unknown option '${a}'" }
+        } else {
+            fail Error { message: "unexpected argument '${a}'" }
+        }
+    }
+    if port == 0 || port > 65535 {
+        fail Error { message: "--port must be 1..65535" }
+    }
+    DiscoverOptions { timeout_ms, qr, state_dir, port: port.to_u16(), tls }
+}
+
+/// ASCII lowercase copy of `s` (DNS labels are lowercase by convention).
+pub fn ascii_lowercase(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            std.text.push_byte(mut out, b + 32u8)
+        } else {
+            std.text.push_byte(mut out, b)
+        }
+        i += 1
+    }
+    out
+}
+
+/// The DNS-SD service record `bdrop serve` / `bdrop receive` advertise:
+/// instance `bdrop-<device>`, host `<device>.local`, TXT `v=1 name=<device>`.
+pub fn mdns_service_for(device: str, ip: [u8; 4], port: u16) -> MdnsService {
+    let label = ascii_lowercase(device)
+    MdnsService {
+        instance: "${INSTANCE_PREFIX}${label}",
+        host: "${label}.local",
+        port,
+        ip,
+        txt: "v=1 name=${device}",
+        ttl: 120u32,
+    }
+}
+
+/// One `bdrop discover` peer line: name, host, port, ip and TXT.
+pub fn format_peer(p: MdnsPeer) -> str {
+    "  ${p.name}  host=${p.host}  port=${p.port}  ip=${p.ip}  txt=${p.txt}"
+}
+
+/// The `bdrop discover` peer listing: a count line followed by one line per
+/// peer (or `(no peers found)`).
+pub fn format_peers(peers: Vec<MdnsPeer>) -> str {
+    let out: str = "peers: ${peers.len()}\n"
+    if peers.len() == 0u64 {
+        std.text.push(mut out, "  (no peers found)\n")
+        return out
+    }
+    for p in peers {
+        std.text.push(mut out, format_peer(p))
+        std.text.push(mut out, "\n")
+    }
+    out
+}
+
+/// The pairing URL text plus its terminal QR block (`qr_terminal`).
+pub fn format_qr_block(url: str) -> str {
+    let out: str = "pairing URL: ${url}\n"
+    let qr_opt = qr_terminal(url)
+    if qr_opt is .Some(qr) {
+        std.text.push(mut out, qr)
+        std.text.push(mut out, "\n")
+    } else {
+        std.text.push(mut out, "(QR unavailable: URL too long)\n")
+    }
+    out
+}
+
+/// Summary printed by `bdrop receive --once` when a transfer completes.
+pub fn format_received(t: Transfer) -> str {
+    "received ${t.manifest.name} (${t.manifest.size} bytes) -> ${t.path}\n  id:     ${t.id}\n  blake3: ${t.manifest.hash}\n"
+}
+
+/// Ids of the transfers already `complete` in `transfers`.
+pub fn completed_ids(transfers: Vec<Transfer>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for t in transfers {
+        if t.status == STATUS_COMPLETE {
+            ids.push(t.id.clone())
+        }
+    }
+    ids
+}
+
+/// First transfer in `transfers` that is `complete` and whose id was not
+/// already complete in `before` (the snapshot taken when `receive --once`
+/// started). `None` while nothing new has landed.
+pub fn receive_once_completed(before: Vec<str>, transfers: Vec<Transfer>) -> Option<Transfer> {
+    for t in transfers {
+        if t.status == STATUS_COMPLETE {
+            let seen: bool = false
+            for id in before {
+                if id == t.id {
+                    seen = true
+                }
+            }
+            if !seen {
+                return .Some(t.clone())
+            }
+        }
+    }
+    .None
 }
 
 fn resolve_web_dir() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
@@ -142,70 +431,127 @@ fn resolve_base_url(host: str, port: u16) -> str needs { http.Client, std.sys.Cl
     "http://${host}:${port}"
 }
 
-fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } {
-    let port: u64 = DEFAULT_PORT.to_u64()
-    let host: str = "0.0.0.0"
-    let use_tls: bool = true
-    let state_dir: str = default_state_dir()
-    let receive_dir: str = ""
-    let web_dir: str = ""
-    let device: str = ""
-    let auto_accept: bool = true
-    let i: u64 = 0
-    while i < args.len() {
-        let a = args[i]
-        if a == "--port" && i + 1 < args.len() {
-            port = parse_u64_flag(args[i + 1], "--port") catch { Error { message } => { std.sys.Stdio.eprintln("bdrop: ${message}"); return 2 } }
-            i += 2
-        } else if a == "--host" && i + 1 < args.len() {
-            host = args[i + 1].clone()
-            i += 2
-        } else if a == "--dir" && i + 1 < args.len() {
-            receive_dir = args[i + 1].clone()
-            i += 2
-        } else if a == "--state" && i + 1 < args.len() {
-            state_dir = args[i + 1].clone()
-            i += 2
-        } else if a == "--web" && i + 1 < args.len() {
-            web_dir = args[i + 1].clone()
-            i += 2
-        } else if a == "--device" && i + 1 < args.len() {
-            device = args[i + 1].clone()
-            i += 2
-        } else if a == "--manual-accept" {
-            auto_accept = false
-            i += 1
-        } else if a == "--no-tls" {
-            use_tls = false
-            i += 1
-        } else if a.starts_with("--") {
-            std.sys.Stdio.eprintln("bdrop: unknown option '${a}'")
-            return 2
+/// mDNS responder loop: opens the 5353 responder socket on `ip`, announces
+/// `_bdrop._tcp.local` for `device` and answers queries until the task is
+/// cancelled (re-announcing every 30 s).
+fn mdns_advertise_loop(ip: [u8; 4], port: u16, device: str) needs { Ws2, std.sys.Clock, std.tasks.Tasks } {
+    let svc = mdns_service_for(device, ip, port)
+    let adv_opt = advertise_open(ip)
+    if adv_opt is .None {
+        return
+    }
+    let adv = adv_opt ?? return
+    let _ = advertise_announce(adv, svc)
+    let last_announce: u64 = std.time.wall_ns().to_u64() / 1_000_000u64
+    while !std.tasks.scope_cancelled() {
+        let _ = advertise_poll(adv, svc)
+        let now: u64 = std.time.wall_ns().to_u64() / 1_000_000u64
+        if now >= last_announce + 30_000u64 {
+            let _ = advertise_announce(adv, svc)
+            last_announce = now
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    advertise_close(adv)
+}
+
+/// Watches for the one-shot receive to finish (or Ctrl+C) using a console
+/// signal watcher; returns 0 on completion or interrupt.
+fn receive_watch_signal(state_dir: str, before: Vec<str>, once: bool, move w: std.sys.SignalWatcher) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals } {
+    let got_transfer: bool = false
+    let interrupted: bool = false
+    while !got_transfer && !interrupted {
+        if once {
+            let done = receive_once_completed(before, load_store(state_dir))
+            if done is .Some(t) {
+                std.sys.Stdio.write_out(format_received(t)) catch { std.sys.IoError { .. } => () }
+                got_transfer = true
+            }
+        }
+        if !got_transfer {
+            let sig = std.sys.Signals.wait(w, .Some(100_000_000u64)) catch { std.sys.IoError { .. } => .None }
+            if sig is .Some(_) {
+                std.sys.Stdio.eprintln("bdrop: interrupted; exiting")
+                interrupted = true
+            }
+        }
+    }
+    std.sys.Signals.close(move w) catch { std.sys.IoError { .. } => () }
+    0
+}
+
+/// Fallback watcher when no signal watcher could be opened: polls the store
+/// every 100 ms (Ctrl+C uses the default process termination).
+fn receive_watch_sleep(state_dir: str, before: Vec<str>, once: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let done_flag: bool = false
+    while !done_flag {
+        if once {
+            let done = receive_once_completed(before, load_store(state_dir))
+            if done is .Some(t) {
+                std.sys.Stdio.write_out(format_received(t)) catch { std.sys.IoError { .. } => () }
+                done_flag = true
+            }
+        }
+        if !done_flag {
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+    }
+    0
+}
+
+/// Waits until a new transfer completes (`once`) or Ctrl+C arrives; returns 0.
+fn receive_watch(state_dir: str, before: Vec<str>, once: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals } {
+    let w_opt: Option<std.sys.SignalWatcher> = try { .Some(std.sys.Signals.open([std.sys.Signal.Int])?) } catch { std.sys.IoError { .. } => .None }
+    match move w_opt {
+        .Some(w) => receive_watch_signal(state_dir, before, once, move w),
+        .None => receive_watch_sleep(state_dir, before, once),
+    }
+}
+
+/// Runs the receive server in a forked task while the main thread watches for
+/// completion / Ctrl+C, then exits the process with the watcher's code.
+fn run_receive_loop(cfg: ServerConfig, mdns_on: bool, ip: [u8; 4], state_dir: str, once: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.os.Libc, std.tasks.Tasks, Ws2 } {
+    let before: Vec<str> = if once { completed_ids(load_store(state_dir)) } else { [] }
+    let port: u16 = cfg.port
+    let device: str = cfg.device.clone()
+    scope {
+        let srv = fork { serve_http(cfg.clone()) }
+        if mdns_on {
+            let adv = fork { mdns_advertise_loop(ip, port, device) }
+            let code = receive_watch(state_dir, before, once)
+            std.tasks.Task.cancel(move srv)
+            std.tasks.Task.cancel(move adv)
+            std.os.exit(code)
+            0u8
         } else {
-            std.sys.Stdio.eprintln("bdrop: unexpected argument '${a}'")
-            return 2
+            let code = receive_watch(state_dir, before, once)
+            std.tasks.Task.cancel(move srv)
+            std.os.exit(code)
+            0u8
         }
     }
-    if port == 0 || port > 65535 {
-        std.sys.Stdio.eprintln("bdrop: --port must be 1..65535")
-        return 2
+}
+
+/// Shared `serve` / `receive` path: resolves defaults, creates dirs, loads or
+/// mints the pairing record, prints the banner (and QR for receive), then runs
+/// the server with mDNS advertising unless `--no-mdns`.
+fn run_server(opts: ServeOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, Ws2 } {
+    let port: u16 = opts.port
+    let host: str = opts.host.clone()
+    let state_dir: str = if opts.state_dir.is_empty() { default_state_dir() } else { opts.state_dir.clone() }
+    let receive_dir: str = if opts.receive_dir.is_empty() { std.path.join(state_dir, "received") } else { opts.receive_dir.clone() }
+    let web_dir: str = if opts.web_dir.is_empty() { resolve_web_dir() } else { opts.web_dir.clone() }
+    let device: str = if opts.device.is_empty() {
+        let h = std.sys.Env.hostname() catch { std.sys.IoError { .. } => "bdrop" }
+        if h.is_empty() { "bdrop" } else { h }
+    } else {
+        opts.device.clone()
     }
-    if parse_ipv4(host) is .None {
-        std.sys.Stdio.eprintln("bdrop: --host must be an IPv4 address (e.g. 127.0.0.1 or 0.0.0.0)")
-        return 2
-    }
-    if receive_dir.is_empty() {
-        receive_dir = std.path.join(state_dir, "received")
-    }
-    if device.is_empty() {
-        device = std.sys.Env.hostname() catch { std.sys.IoError { .. } => "bdrop" }
-        if device.is_empty() {
-            device = "bdrop"
-        }
-    }
-    if web_dir.is_empty() {
-        web_dir = resolve_web_dir()
-    }
+    let use_tls: bool = opts.tls
+    let auto_accept: bool = opts.auto_accept
+    let once: bool = opts.once
+    let mdns: bool = opts.mdns
+    let show_qr: bool = opts.qr
     std.sys.Fs.make_dir_all(state_dir) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bdrop: cannot create state dir '${state_dir}'"); return 1 } }
     std.sys.Fs.make_dir_all(receive_dir) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bdrop: cannot create receive dir '${receive_dir}'"); return 1 } }
     std.sys.Fs.make_dir_all(std.path.join(state_dir, "parts")) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bdrop: cannot create parts dir"); return 1 } }
@@ -215,8 +561,9 @@ fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.En
         return 1
     }
     let pairing: Pairing = pairing_opt ?? return 1
+    let lan: str = local_ipv4() ?? ""
     let cfg = ServerConfig {
-        port: port.to_u16(),
+        port,
         host: host.clone(),
         receive_dir: receive_dir.clone(),
         state_dir: state_dir.clone(),
@@ -225,6 +572,8 @@ fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.En
         auto_accept,
         pairing: pairing.clone(),
         tls: use_tls,
+        fingerprint: "",
+        lan_ip: lan.clone(),
     }
     let auto_str: str = if auto_accept { "on" } else { "off" }
     let scheme: str = if use_tls { "https" } else { "http" }
@@ -237,7 +586,43 @@ fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.En
     std.sys.Stdio.eprintln("  pairing PIN:   ${pairing.pin}")
     std.sys.Stdio.eprintln("  pairing token: ${pairing.token}")
     std.sys.Stdio.eprintln("  auto-accept:   ${auto_str}")
-    serve_http(move cfg)
+    let ip_opt: Option<[u8; 4]> = local_ipv4_octets()
+    let mdns_on: bool = mdns && (ip_opt is .Some(_))
+    let ip: [u8; 4] = ip_opt ?? [0u8, 0u8, 0u8, 0u8]
+    if mdns_on {
+        std.sys.Stdio.eprintln("  mDNS:          _bdrop._tcp.local as ${INSTANCE_PREFIX}${ascii_lowercase(device)} (${ipv4_text(ip)}:${port})")
+    } else if mdns {
+        std.sys.Stdio.eprintln("  mDNS:          off (no LAN IPv4 address)")
+    } else {
+        std.sys.Stdio.eprintln("  mDNS:          off (--no-mdns)")
+    }
+    if show_qr {
+        let url = pairing_url(cfg)
+        std.sys.Stdio.write_out(format_qr_block(url)) catch { std.sys.IoError { .. } => return 1 }
+    }
+    if once {
+        std.sys.Stdio.eprintln("  waiting for one incoming transfer (Ctrl+C to cancel)")
+    } else if show_qr {
+        std.sys.Stdio.eprintln("  waiting for incoming transfers (Ctrl+C to stop)")
+    }
+    if once || show_qr {
+        return run_receive_loop(cfg, mdns_on, ip, state_dir, once)
+    }
+    if mdns_on {
+        scope {
+            let adv = fork { mdns_advertise_loop(ip, port, device) }
+            let code = serve_http(move cfg)
+            std.tasks.Task.cancel(move adv)
+            code
+        }
+    } else {
+        serve_http(move cfg)
+    }
+}
+
+fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, Ws2 } {
+    let opts = parse_serve_args(args, false) catch { Error { message } => { std.sys.Stdio.eprintln("bdrop: ${message}"); return 2 } }
+    run_server(opts)
 }
 
 fn cmd_send(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, http.Client, BdropRootsCtl } {
@@ -393,19 +778,31 @@ fn cmd_info(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
     0
 }
 
-fn cmd_receive(_args: Vec<str>) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("bdrop: `receive` is not implemented in the v0.1.0 skeleton (S6).")
-    std.sys.Stdio.eprintln("Incoming offers are accepted automatically by `bdrop serve`; with --manual-accept use POST /api/accept/{id}.")
-    2
+fn cmd_receive(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, Ws2 } {
+    let opts = parse_serve_args(args, true) catch { Error { message } => { std.sys.Stdio.eprintln("bdrop: ${message}"); return 2 } }
+    run_server(opts)
 }
 
-fn cmd_discover(_args: Vec<str>) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("bdrop: `discover` is not implemented in the v0.1.0 skeleton (mDNS/DNS-SD lands in S4).")
-    std.sys.Stdio.eprintln("Pass host:port explicitly, e.g. `bdrop send file.bin 192.168.1.20:7717`.")
-    2
+fn cmd_discover(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let opts = parse_discover_args(args) catch { Error { message } => { std.sys.Stdio.eprintln("bdrop: ${message}"); return 2 } }
+    let peers = browse(opts.timeout_ms)
+    std.sys.Stdio.write_out(format_peers(peers)) catch { std.sys.IoError { .. } => return 1 }
+    if opts.qr {
+        let state_dir: str = if opts.state_dir.is_empty() { default_state_dir() } else { opts.state_dir.clone() }
+        let p_opt = load_pairing(state_dir)
+        if p_opt is .None {
+            std.sys.Stdio.eprintln("bdrop: no pairing record in '${state_dir}' (run `bdrop serve` once)")
+            return 1
+        }
+        let pairing: Pairing = p_opt ?? return 1
+        let host: str = local_ipv4() ?? "127.0.0.1"
+        let url = qr_payload(host, opts.port, "", pairing.token, opts.tls)
+        std.sys.Stdio.write_out(format_qr_block(url)) catch { std.sys.IoError { .. } => return 1 }
+    }
+    0
 }
 
-fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, http.Client, BdropRootsCtl } {
+fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, Ws2, http.Client, BdropRootsCtl } {
     seed_local_ca()
     let args = std.os.args()
     if args.len() == 0 {
@@ -448,7 +845,7 @@ fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock
 
 pub fn main() -> u8 {
     let client_cfg: http.ClientReactorConfig = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
-    provide { std.sys.Host, BdropRoots, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_cfg) } {
+    provide { Ws2, std.os.Libc, std.sys.Host, BdropRoots, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_cfg) } {
         run_cli()
     }
 }

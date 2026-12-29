@@ -2,11 +2,14 @@ namespace bdrop
 
 // Store seam (S6): history + resume state persisted under the state dir.
 //
-// The skeleton keeps the transfer table in memory and mirrors it to
+// The daemon keeps the transfer table in memory and mirrors it to
 // `<state_dir>/transfers.json` after every state change, so a restarted
 // daemon keeps its history and can resume partial uploads (the partial bytes
-// live in `<state_dir>/parts/<id>.part`). S6 replaces the snapshot with an
-// append-only journal and adds history queries.
+// live in `<state_dir>/parts/<id>.part`). `save_store` publishes the snapshot
+// atomically: `std.sys.Fs.write_atomic` writes an exclusive sibling temp file
+// and renames it over `transfers.json`, so a crash mid-write can never
+// truncate or corrupt the previous snapshot; `load_store` treats a missing,
+// malformed or foreign-version file as an empty table.
 
 /// One transfer record: the manifest, its state machine position, which
 /// chunks have landed, where the bytes live and the per-session download
@@ -61,7 +64,10 @@ pub fn load_store(state_dir: str) -> Vec<Transfer> needs { std.sys.Fs } {
     sf.transfers
 }
 
-/// Atomically replaces `<state_dir>/transfers.json` with `transfers`.
+/// Atomically replaces `<state_dir>/transfers.json` with `transfers`: the JSON
+/// snapshot is written to an exclusive sibling temp file and renamed over the
+/// target (`std.sys.Fs.write_atomic`), so a crash cannot leave a truncated
+/// snapshot behind. A failed write leaves the previous file intact.
 pub fn save_store(state_dir: str, transfers: Vec<Transfer>) needs { std.sys.Fs } {
     let sf = StoreFile { protocol: PROTOCOL_VERSION, transfers: transfers.clone() }
     let json = std.json.encode(sf)
