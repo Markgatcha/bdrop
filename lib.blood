@@ -37,11 +37,11 @@ pub fn manifest_for_bytes(name: str, data: [u8], sender: str, created_ms: u64) -
 
 /// Sends one file to a bdrop daemon at `url` (for example
 /// `http://127.0.0.1:7717`) using the pairing `token`.
-pub fn send_file_to(url: str, token: str, sender: str, path: str, name: str) -> SendResult needs { std.sys.Fs, std.sys.Clock, http.Client } {
+pub fn send_file_to(url: str, token: str, sender: str, path: str, name: str) -> SendResult needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Env, std.sys.Process } {
     send_file(SendOptions { url: url.clone(), token: token.clone(), sender: sender.clone() }, path, name)
 }
 
 /// Runs the bdrop daemon with `cfg` until the process is stopped.
-pub fn serve(move cfg: ServerConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn serve(move cfg: ServerConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } {
     serve_http(move cfg)
 }

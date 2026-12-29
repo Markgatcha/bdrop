@@ -39,7 +39,7 @@ test "hash_file matches hash_bytes on a real temp file over 4 MiB" {
 }
 
 test "store_chunk and finalize_transfer assemble a multi-chunk file" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemEnv, std.sys.SystemProcess } {
         let data: Vec<u8> = []
         let i: u64 = 0
         while i < CHUNK_SIZE * 2 + 1234 {

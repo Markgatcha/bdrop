@@ -377,7 +377,7 @@ fn handle_info(st: ServerState, authenticated: bool) -> http.Response {
     http.Response.json(200, info)
 }
 
-fn handle_offer(mut st: ServerState, body: [u8]) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+fn handle_offer(mut st: ServerState, body: [u8]) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } {
     let parsed: Option<Offer> = try { .Some(std.json.decode_bytes<Offer>(body)?) } catch { std.json.Bad { .. } => .None }
     if parsed is .None {
         return error_response(400, ERR_MALFORMED_PAYLOAD, "request body is not a valid Offer JSON document")
@@ -453,7 +453,7 @@ fn handle_offer(mut st: ServerState, body: [u8]) -> http.Response needs { std.sy
     http.Response.json(201, offer_response(t, false))
 }
 
-fn handle_upload(mut st: ServerState, id: str, query: str, header_chunk: Option<str>, body: [u8]) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+fn handle_upload(mut st: ServerState, id: str, query: str, header_chunk: Option<str>, body: [u8]) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     if !is_valid_transfer_id(id) {
         return error_response(404, ERR_NOT_FOUND, "transfer '${id}' not found")
     }
@@ -493,8 +493,9 @@ fn handle_upload(mut st: ServerState, id: str, query: str, header_chunk: Option<
         save_state(st)
         return error_response(outcome.status, outcome.error_code, outcome.message)
     }
+    let ack_size: u64 = chunk_len(t.manifest.size, t.manifest.chunk_size, index)
     if outcome.duplicate {
-        return http.Response.json(200, chunk_ack(t, index, body.len, true, false))
+        return http.Response.json(200, chunk_ack(t, index, ack_size, true, false))
     }
     push_event(mut st, "transfer.progress", t, "")
     if t.received.len() == t.manifest.chunks {
@@ -502,16 +503,19 @@ fn handle_upload(mut st: ServerState, id: str, query: str, header_chunk: Option<
             replace_transfer(mut st, t)
             push_event(mut st, "transfer.completed", t, "stored as ${t.path}")
             save_state(st)
-            return http.Response.json(200, chunk_ack(t, index, body.len, false, true))
+            return http.Response.json(200, chunk_ack(t, index, ack_size, false, true))
         }
         replace_transfer(mut st, t)
-        push_event(mut st, "transfer.failed", t, "file BLAKE3 mismatch")
+        push_event(mut st, "transfer.failed", t, "file verification failed")
         save_state(st)
+        if t.manifest.compression == COMP_JXL {
+            return error_response(422, ERR_FILE_HASH_MISMATCH, "file BLAKE3 mismatch after JPEG XL decode (expected ${t.manifest.hash})")
+        }
         return error_response(422, ERR_FILE_HASH_MISMATCH, "file BLAKE3 mismatch (expected ${t.manifest.hash})")
     }
     replace_transfer(mut st, t)
     save_state(st)
-    http.Response.json(200, chunk_ack(t, index, body.len, false, false))
+    http.Response.json(200, chunk_ack(t, index, ack_size, false, false))
 }
 
 fn handle_download(st: ServerState, id: str, token_opt: Option<str>, range_opt: Option<str>) -> http.Response needs { std.sys.Fs } {
@@ -729,7 +733,7 @@ fn new_server_state(move cfg: ServerConfig, move loaded: Vec<Transfer>, started_
     std.sync.Shared.new_mutex<ServerState>(ServerState { cfg, started_ms, transfers: loaded, events: [], next_seq: 1 })
 }
 
-pub layer BdropApp(move cfg: ServerConfig, move loaded: Vec<Transfer>, started_ms: u64): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub layer BdropApp(move cfg: ServerConfig, move loaded: Vec<Transfer>, started_ms: u64): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } {
     let state: std.sync.Shared<std.sync.Mutex<ServerState>> = new_server_state(move cfg, move loaded, started_ms)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -861,7 +865,7 @@ pub layer BdropApp(move cfg: ServerConfig, move loaded: Vec<Transfer>, started_m
 }
 
 /// Runs the bdrop HTTP server on `cfg.host:cfg.port` until the process stops.
-fn serve_plain(move cfg: ServerConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+fn serve_plain(move cfg: ServerConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } {
     let port: u16 = cfg.port
     let host: str = cfg.host.clone()
     let addr: u32 = parse_ipv4(host) ?? http.LOOPBACK
@@ -1048,7 +1052,7 @@ pub fn load_or_create_tls(state_dir: str, ip_host: str, now_ns: i64) -> Option<T
     generate_tls(state_dir, ip_host, now_ns)
 }
 
-fn serve_tls(move cfg: ServerConfig, material: TlsMaterial) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+fn serve_tls(move cfg: ServerConfig, material: TlsMaterial) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } {
     let port: u16 = cfg.port
     let host: str = cfg.host.clone()
     let addr: u32 = parse_ipv4(host) ?? http.LOOPBACK
@@ -1091,7 +1095,7 @@ fn serve_tls(move cfg: ServerConfig, material: TlsMaterial) -> u8 needs { std.sy
 
 /// Runs the bdrop server on `cfg.host:cfg.port` until the process stops: TLS 1.3
 /// by default, plain HTTP/1.1 when `cfg.tls` is false.
-pub fn serve_http(move cfg: ServerConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn serve_http(move cfg: ServerConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } {
     let lan: str = local_ipv4() ?? ""
     cfg.lan_ip = lan.clone()
     if cfg.tls {

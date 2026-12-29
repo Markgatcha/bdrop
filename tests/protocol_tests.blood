@@ -87,7 +87,7 @@ test "validate_manifest accepts a built manifest and rejects broken ones" {
     let e4 = validate_manifest(bad_hash) ?? ValidationError { code: "", message: "" }
     assert e4.code == ERR_INVALID_MANIFEST
 
-    let bad_comp = Manifest { protocol: 1, name: m.name.clone(), size: m.size, mime: m.mime.clone(), chunk_size: m.chunk_size, chunks: m.chunks, hash: m.hash.clone(), tree_root: m.tree_root.clone(), chunk_hashes: m.chunk_hashes.clone(), compression: "zstd", original_size: m.original_size, sender: m.sender.clone(), created_ms: m.created_ms }
+    let bad_comp = Manifest { protocol: 1, name: m.name.clone(), size: m.size, mime: m.mime.clone(), chunk_size: m.chunk_size, chunks: m.chunks, hash: m.hash.clone(), tree_root: m.tree_root.clone(), chunk_hashes: m.chunk_hashes.clone(), compression: "gzip", original_size: m.original_size, sender: m.sender.clone(), created_ms: m.created_ms }
     let e5 = validate_manifest(bad_comp) ?? ValidationError { code: "", message: "" }
     assert e5.code == ERR_UNSUPPORTED_COMPRESSION
 

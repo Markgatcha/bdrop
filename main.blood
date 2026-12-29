@@ -1,7 +1,7 @@
 namespace bdrop
 
 fn usage_text() -> str {
-    "bdrop ${VERSION} - hyper-fast file & image transfer (protocol ${PROTOCOL_VERSION})\n\nusage:\n  bdrop serve [--port 7717] [--host 0.0.0.0] [--dir <receive dir>] [--state <state dir>] [--web <web dir>] [--device <name>] [--manual-accept] [--no-tls]\n  bdrop send <file> <host:port> [--token <pairing token>] [--name <display name>] [--sender <device name>] [--streams N]\n  bdrop info [host:port]\n  bdrop receive [host:port]      (stub in the v0.1.0 skeleton; S6)\n  bdrop discover                 (stub in the v0.1.0 skeleton; S4)\n  bdrop --version\n  bdrop --help\n\nUploads require the pairing token printed by `bdrop serve` (or `bdrop info`):\npass --token, set BDROP_TOKEN, or run `bdrop send` on the daemon machine (it\nreads <state dir>/pairing.json). The pairing PIN works as a token too.\n\nexit codes: 0 success, 1 transfer/IO error, 2 usage error\n"
+    "bdrop ${VERSION} - hyper-fast file & image transfer (protocol ${PROTOCOL_VERSION})\n\nusage:\n  bdrop serve [--port 7717] [--host 0.0.0.0] [--dir <receive dir>] [--state <state dir>] [--web <web dir>] [--device <name>] [--manual-accept] [--no-tls]\n  bdrop send <file> <host:port> [--token <pairing token>] [--name <display name>] [--sender <device name>] [--streams N] [--compress auto|zstd|jxl|none]\n  bdrop info [host:port]\n  bdrop receive [host:port]      (stub in the v0.1.0 skeleton; S6)\n  bdrop discover                 (stub in the v0.1.0 skeleton; S4)\n  bdrop --version\n  bdrop --help\n\nUploads require the pairing token printed by `bdrop serve` (or `bdrop info`):\npass --token, set BDROP_TOKEN, or run `bdrop send` on the daemon machine (it\nreads <state dir>/pairing.json). The pairing PIN works as a token too.\n\nCompression: --compress auto (default) sends JPEGs as JPEG XL when the JXL is\nstrictly smaller and decodes back bit-exact, and everything else raw; zstd\ncompresses every chunk as its own zstd frame; jxl forces JPEG XL (falling back\nto raw when not possible); none sends the file bytes unchanged.\n\nexit codes: 0 success, 1 transfer/IO error, 2 usage error\n"
 }
 
 fn basename(path: str) -> str {
@@ -240,7 +240,7 @@ fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.En
     serve_http(move cfg)
 }
 
-fn cmd_send(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, http.Client, BdropRootsCtl } {
+fn cmd_send(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, http.Client, BdropRootsCtl } {
     let file: str = ""
     let target: str = ""
     let token: str = ""
@@ -248,6 +248,7 @@ fn cmd_send(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
     let sender: str = ""
     let state_dir: str = ""
     let streams: u64 = DEFAULT_STREAMS
+    let compress: str = "auto"
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
@@ -256,6 +257,9 @@ fn cmd_send(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
             i += 2
         } else if a == "--streams" && i + 1 < args.len() {
             streams = parse_u64_flag(args[i + 1], "--streams") catch { Error { message } => { std.sys.Stdio.eprintln("bdrop: ${message}"); return 2 } }
+            i += 2
+        } else if a == "--compress" && i + 1 < args.len() {
+            compress = args[i + 1].clone()
             i += 2
         } else if a == "--token" && i + 1 < args.len() {
             token = args[i + 1].clone()
@@ -281,7 +285,11 @@ fn cmd_send(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
         }
     }
     if file.is_empty() || target.is_empty() {
-        std.sys.Stdio.eprintln("bdrop: usage: bdrop send <file> <host:port> [--token <token>] [--name <name>] [--sender <name>] [--streams N]")
+        std.sys.Stdio.eprintln("bdrop: usage: bdrop send <file> <host:port> [--token <token>] [--name <name>] [--sender <name>] [--streams N] [--compress auto|zstd|jxl|none]")
+        return 2
+    }
+    if compress != "auto" && compress != COMP_NONE && compress != COMP_ZSTD && compress != COMP_JXL {
+        std.sys.Stdio.eprintln("bdrop: --compress must be one of auto, zstd, jxl, none (got '${compress}')")
         return 2
     }
     let hp_opt = parse_host_port(target)
@@ -322,7 +330,7 @@ fn cmd_send(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
     }
     let url = resolve_base_url(host, port)
     let timer = std.time.Timer.start()
-    let res = send_file_streams(SendOptions { url: url.clone(), token: token.clone(), sender: sender.clone() }, file.clone(), name.clone(), streams)
+    let res = send_file_streams(SendOptions { url: url.clone(), token: token.clone(), sender: sender.clone(), compression: compress.clone() }, file.clone(), name.clone(), streams)
     let ms: u64 = timer.elapsed_ns() / 1_000_000
     if !res.ok {
         std.sys.Stdio.eprintln("bdrop: send failed: ${res.message}")
@@ -334,7 +342,15 @@ fn cmd_send(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
     } else if res.skipped_chunks > 0 {
         std.text.push(mut line, " [resumed: ${res.skipped_chunks} chunks already present]")
     }
+    let comp_line: str = if res.compression == COMP_JXL {
+        "  compression: jxl (${res.original_size} bytes JPEG -> ${res.size} bytes JXL)\n"
+    } else if res.compression == COMP_ZSTD && res.wire_bytes > 0 {
+        "  compression: zstd (${res.size} bytes -> ${res.wire_bytes} wire bytes)\n"
+    } else {
+        "  compression: ${res.compression}\n"
+    }
     std.text.push(mut line, "\n  id:     ${res.id}\n  blake3: ${res.hash}\n")
+    std.text.push(mut line, comp_line)
     std.sys.Stdio.write_out(line) catch { std.sys.IoError { .. } => return 1 }
     0
 }

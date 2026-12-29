@@ -53,7 +53,7 @@ fn prep_dirs() needs { std.sys.Fs } {
 }
 
 test "http api: info, offer, upload, download, events, dedup" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, BdropApp(move test_cfg(true), [], 1) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.SystemEnv, std.sys.SystemProcess, BdropApp(move test_cfg(true), [], 1) } {
         prep_dirs()
         let info = http.call(.Get, "/api/info")
         assert info.status == 200
@@ -121,7 +121,7 @@ test "http api: info, offer, upload, download, events, dedup" {
 }
 
 test "manual accept: pending offer rejects uploads until accepted" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, BdropApp(move test_cfg(false), [], 1) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.SystemEnv, std.sys.SystemProcess, BdropApp(move test_cfg(false), [], 1) } {
         prep_dirs()
         let m = build_manifest("manual.txt", b"manual body", "tester", 1)
         let offer_json = std.json.encode(Offer { protocol: 1, manifest: m })
@@ -142,7 +142,7 @@ test "manual accept: pending offer rejects uploads until accepted" {
 }
 
 test "chunk errors: hash mismatch, size mismatch, out of range, bad manifest" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, BdropApp(move test_cfg(true), [], 1) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.SystemEnv, std.sys.SystemProcess, BdropApp(move test_cfg(true), [], 1) } {
         prep_dirs()
         let m = build_manifest("data.bin", b"0123456789", "tester", 1)
         let offer_json = std.json.encode(Offer { protocol: 1, manifest: m.clone() })
@@ -185,7 +185,7 @@ test "chunk errors: hash mismatch, size mismatch, out of range, bad manifest" {
 }
 
 test "accept body: optional Accept JSON is validated" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, BdropApp(move test_cfg(false), [], 1) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.SystemEnv, std.sys.SystemProcess, BdropApp(move test_cfg(false), [], 1) } {
         prep_dirs()
         let m = build_manifest("decide.txt", b"decide me", "tester", 1)
         let offer_json = std.json.encode(Offer { protocol: 1, manifest: m })
@@ -225,7 +225,7 @@ test "accept body: optional Accept JSON is validated" {
 }
 
 test "reject flow and empty file" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, BdropApp(move test_cfg(false), [], 1) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.SystemEnv, std.sys.SystemProcess, BdropApp(move test_cfg(false), [], 1) } {
         prep_dirs()
         let m = build_manifest("reject.txt", b"nope", "tester", 1)
         let offer_json = std.json.encode(Offer { protocol: 1, manifest: m })

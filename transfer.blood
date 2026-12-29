@@ -109,22 +109,35 @@ fn chunk_fail(status: u16, code: str, message: str) -> ChunkOutcome {
 /// its offset in the partial file and records it. Idempotent for chunks that
 /// already landed. `complete` is true once every chunk has landed (the caller
 /// then runs `finalize_transfer`).
+///
+/// For `"zstd"` manifests the body is one zstd frame: it is decoded to exactly
+/// `chunk_len(size, chunk_size, index)` bytes before the size check, the
+/// `chunk_hashes[index]` check and the write, so the partial file always holds
+/// the original bytes. A corrupt frame or a wrong decoded length is rejected
+/// with `422 chunk_hash_mismatch` and nothing is stored. `"none"` and `"jxl"`
+/// bodies are stored as uploaded (`"jxl"` chunks are slices of the JXL stream).
 pub fn store_chunk(mut t: Transfer, index: u64, bytes: [u8], now_ms: u64) -> ChunkOutcome needs { std.sys.Fs } {
     if index >= t.manifest.chunks {
         return chunk_fail(400, ERR_CHUNK_OUT_OF_RANGE, "chunk index ${index} is out of range (chunks=${t.manifest.chunks})")
     }
     let expected: u64 = chunk_len(t.manifest.size, t.manifest.chunk_size, index)
-    if bytes.len != expected {
-        return chunk_fail(400, ERR_CHUNK_SIZE_MISMATCH, "chunk ${index} must be ${expected} bytes, got ${bytes.len}")
+    let payload: Vec<u8> = if t.manifest.compression == COMP_ZSTD {
+        let decoded = zstd_decompress(bytes, expected) ?? return chunk_fail(422, ERR_CHUNK_HASH_MISMATCH, "chunk ${index} zstd frame is corrupt or does not decode to ${expected} bytes")
+        decoded
+    } else {
+        if bytes.len != expected {
+            return chunk_fail(400, ERR_CHUNK_SIZE_MISMATCH, "chunk ${index} must be ${expected} bytes, got ${bytes.len}")
+        }
+        std.slice.to_vec(bytes)
     }
     if received_contains(t, index) {
         return ChunkOutcome { ok: true, status: 200, error_code: "", message: "", duplicate: true, complete: t.status == STATUS_COMPLETE }
     }
-    if !verify_chunk(t.manifest, index, bytes) {
+    if !verify_chunk(t.manifest, index, payload[0..payload.len()]) {
         return chunk_fail(422, ERR_CHUNK_HASH_MISMATCH, "chunk ${index} BLAKE3 mismatch (expected ${t.manifest.chunk_hashes[index]})")
     }
     let fd = std.sys.Fs.open(t.part_path, std.sys.OpenHow.ReadWriteCreate) catch { std.sys.IoError { .. } => return chunk_fail(500, ERR_INTERNAL, "cannot open part file for transfer ${t.id}") }
-    let written = std.sys.Fs.write_at(fd, index * t.manifest.chunk_size, bytes) catch { std.sys.IoError { .. } => { std.sys.Fs.close_quiet(move fd); return chunk_fail(500, ERR_INTERNAL, "cannot write chunk ${index}") } }
+    let written = std.sys.Fs.write_at(fd, index * t.manifest.chunk_size, payload[0..payload.len()]) catch { std.sys.IoError { .. } => { std.sys.Fs.close_quiet(move fd); return chunk_fail(500, ERR_INTERNAL, "cannot write chunk ${index}") } }
     std.sys.Fs.close_quiet(move fd)
     if written != expected {
         return chunk_fail(500, ERR_INTERNAL, "short write for chunk ${index}")
@@ -143,7 +156,46 @@ pub fn store_chunk(mut t: Transfer, index: u64, bytes: [u8], now_ms: u64) -> Chu
 /// Receiver step: verifies the whole partial file against `manifest.hash`,
 /// moves it to a collision-free name in `receive_dir` and marks `t` complete.
 /// On mismatch the partial file is removed and `t` becomes `failed`.
-pub fn finalize_transfer(mut t: Transfer, receive_dir: str, now_ms: u64) -> bool needs { std.sys.Fs } {
+///
+/// For `"jxl"` manifests the partial file holds the JXL stream: it is decoded
+/// with `jxl_decode_verified(jxl, original_size, hash)` and the reconstructed
+/// JPEG is written to `receive_dir` (the JXL part file is removed). A decode
+/// failure or hash mismatch fails the transfer with `file_hash_mismatch`.
+/// `"none"` and `"zstd"` partial files already hold the original bytes and are
+/// verified against `manifest.hash` directly.
+pub fn finalize_transfer(mut t: Transfer, receive_dir: str, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if t.manifest.compression == COMP_JXL {
+        let jxl = std.sys.Fs.read(t.part_path) catch { std.sys.IoError { .. } => {
+            t.status = STATUS_FAILED
+            t.error = ERR_INTERNAL
+            t.updated_ms = now_ms
+            return false
+        } }
+        let jpg_opt = jxl_decode_verified(jxl[0..jxl.len()], t.manifest.original_size, t.manifest.hash.clone())
+        if jpg_opt is .None {
+            t.status = STATUS_FAILED
+            t.error = ERR_FILE_HASH_MISMATCH
+            t.updated_ms = now_ms
+            std.sys.Fs.remove(t.part_path) catch { std.sys.IoError { .. } => () }
+            return false
+        }
+        let jpg: Vec<u8> = jpg_opt ?? return false
+        let dest = unique_dest(receive_dir, t.manifest.name)
+        let write_ok: bool = try { let _ = std.sys.Fs.write(dest, jpg)?; true } catch { std.sys.IoError { .. } => false }
+        if !write_ok {
+            t.status = STATUS_FAILED
+            t.error = ERR_INTERNAL
+            t.updated_ms = now_ms
+            return false
+        }
+        std.sys.Fs.remove(t.part_path) catch { std.sys.IoError { .. } => () }
+        t.path = dest
+        t.status = STATUS_COMPLETE
+        t.error = ""
+        t.completed_ms = now_ms
+        t.updated_ms = now_ms
+        return true
+    }
     let actual_opt = hash_file(t.part_path)
     if actual_opt is .None {
         t.status = STATUS_FAILED
@@ -184,6 +236,12 @@ pub struct SendOptions {
     pub url: str,
     pub token: str,
     pub sender: str,
+    /// Compression mode: `"auto"` (default), `"none"`, `"zstd"` or `"jxl"`.
+    /// `"auto"` sends JPEGs as `"jxl"` when `jxl_encode` succeeds (tools
+    /// available, strictly smaller, bit-exact round trip) and everything else
+    /// as `"none"`; `"jxl"` falls back to `"none"` when encoding is not
+    /// possible; `"zstd"` compresses every chunk as its own zstd frame.
+    pub compression: str = "auto",
 }
 
 /// Outcome of `send_file`.
@@ -197,10 +255,17 @@ pub struct SendResult {
     pub skipped_chunks: u64,
     pub dedup: bool,
     pub message: str,
+    /// Compression actually used: `"none"`, `"zstd"` or `"jxl"`.
+    pub compression: str = "",
+    /// Original file length in bytes (`size` is the wire length for `"jxl"`).
+    pub original_size: u64 = 0,
+    /// Total chunk body bytes uploaded (compressed frames for `"zstd"`, the
+    /// JXL stream for `"jxl"`; `0` when nothing was uploaded).
+    pub wire_bytes: u64 = 0,
 }
 
 fn send_fail(message: str) -> SendResult {
-    SendResult { ok: false, id: "", hash: "", size: 0, chunks: 0, uploaded_chunks: 0, skipped_chunks: 0, dedup: false, message: message.clone() }
+    SendResult { ok: false, id: "", hash: "", size: 0, chunks: 0, uploaded_chunks: 0, skipped_chunks: 0, dedup: false, message: message.clone(), compression: "", original_size: 0, wire_bytes: 0 }
 }
 
 fn error_message_from(status: u16, body: str) -> str {
@@ -230,8 +295,18 @@ pub const DEFAULT_STREAMS: u64 = 4
 /// content hash short-circuits as a dedup hit.
 ///
 /// Chunks are uploaded over `DEFAULT_STREAMS` concurrent streams.
-pub fn send_file(opts: SendOptions, path: str, name: str) -> SendResult needs { std.sys.Fs, std.sys.Clock, http.Client } {
+pub fn send_file(opts: SendOptions, path: str, name: str) -> SendResult needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Env, std.sys.Process } {
     send_file_streams(opts, path, name, DEFAULT_STREAMS)
+}
+
+/// Chunk body for `index` of the wire stream: the raw slice for `"none"` and
+/// `"jxl"`, one zstd frame of the original chunk for `"zstd"`.
+fn upload_body(wire: [u8], index: u64, chunk_mode: str) -> Vec<u8> {
+    let chunk = chunk_bytes(wire, index)
+    if chunk_mode == COMP_ZSTD {
+        return zstd_compress(chunk[0..chunk.len()])
+    }
+    chunk
 }
 
 /// Like `send_file`, uploading up to `streams` chunks at once (`0` or `1` is
@@ -239,10 +314,45 @@ pub fn send_file(opts: SendOptions, path: str, name: str) -> SendResult needs { 
 /// chunk requests with `streams` in flight, so the reactor client keeps its
 /// pooled connections busy across the batch; a sequential transport still
 /// completes every chunk in order.
-pub fn send_file_streams(opts: SendOptions, path: str, name: str, streams: u64) -> SendResult needs { std.sys.Fs, std.sys.Clock, http.Client } {
+///
+/// `opts.compression` selects the wire encoding (see `SendOptions` and
+/// docs/PROTOCOL.md §3.7):
+/// - `"auto"` (default): `jxl_encode` the whole file when it succeeds (JPEG,
+///   tools available, strictly smaller, bit-exact round trip); the manifest
+///   describes the JXL stream (`size`, `chunks`, `chunk_hashes`, `tree_root`)
+///   while `hash` and `original_size` describe the original JPEG. Everything
+///   else goes as `"none"`.
+/// - `"jxl"`: same as `"auto"` for JPEGs, falling back to `"none"` when
+///   `jxl_encode` returns `None`.
+/// - `"zstd"`: the manifest describes the original file; each uploaded chunk
+///   is `zstd_compress(chunk)` (a frame that decodes back to the original
+///   chunk, whose BLAKE3 is `chunk_hashes[i]`).
+/// - `"none"`: the file bytes as-is.
+pub fn send_file_streams(opts: SendOptions, path: str, name: str, streams: u64) -> SendResult needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Env, std.sys.Process } {
     let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return send_fail("cannot read '${path}'") }
     let now_ms: u64 = std.time.wall_ns().to_u64() / 1_000_000
+    let requested: str = if opts.compression.is_empty() { "auto" } else { opts.compression.clone() }
+    if requested != "auto" && requested != COMP_NONE && requested != COMP_ZSTD && requested != COMP_JXL {
+        return send_fail("unknown compression mode '${requested}' (expected auto, none, zstd or jxl)")
+    }
     let manifest = build_manifest(name.clone(), data[0..data.len()], opts.sender.clone(), now_ms)
+    let wire: Vec<u8> = data.clone()
+    let chunk_mode: str = COMP_NONE
+    if requested == COMP_ZSTD {
+        manifest.compression = COMP_ZSTD
+        chunk_mode = COMP_ZSTD
+    } else if requested == COMP_JXL || requested == "auto" {
+        let jxl_opt = jxl_encode(data[0..data.len()])
+        if jxl_opt is .Some(jxl) {
+            let jxl_bytes: Vec<u8> = jxl
+            let jxl_manifest = build_manifest(name.clone(), jxl_bytes[0..jxl_bytes.len()], opts.sender.clone(), now_ms)
+            jxl_manifest.hash = hash_bytes(data[0..data.len()])
+            jxl_manifest.original_size = data.len()
+            jxl_manifest.compression = COMP_JXL
+            manifest = jxl_manifest
+            wire = jxl_bytes
+        }
+    }
     let offer = Offer { protocol: PROTOCOL_VERSION, manifest: manifest.clone() }
     let offer_json = std.json.encode(offer)
     let req0 = http.ClientRequest.post("${opts.url}/api/offer").with_bearer(opts.token) catch { _ => return send_fail("invalid pairing token for Authorization header") }
@@ -265,7 +375,7 @@ pub fn send_file_streams(opts: SendOptions, path: str, name: str, streams: u64) 
         return send_fail("transfer failed on the receiver")
     }
     if or.status == STATUS_COMPLETE {
-        return SendResult { ok: true, id: or.id.clone(), hash: manifest.hash.clone(), size: manifest.size, chunks: manifest.chunks, uploaded_chunks: 0, skipped_chunks: manifest.chunks, dedup: or.dedup, message: "" }
+        return SendResult { ok: true, id: or.id.clone(), hash: manifest.hash.clone(), size: manifest.size, chunks: manifest.chunks, uploaded_chunks: 0, skipped_chunks: manifest.chunks, dedup: or.dedup, message: "", compression: manifest.compression.clone(), original_size: manifest.original_size, wire_bytes: 0 }
     }
     let missing: Vec<u64> = []
     let i: u64 = 0
@@ -278,11 +388,13 @@ pub fn send_file_streams(opts: SendOptions, path: str, name: str, streams: u64) 
     let skipped: u64 = manifest.chunks - missing.len()
     let width: u64 = if streams == 0 { 1 } else { streams }
     let uploaded: u64 = 0
+    let wire_bytes: u64 = 0
     if width <= 1 {
         let i: u64 = 0
         while i < missing.len() {
             let idx: u64 = missing[i]
-            let chunk = chunk_bytes(data[0..data.len()], idx)
+            let chunk = upload_body(wire[0..wire.len()], idx, chunk_mode.clone())
+            let body_len: u64 = chunk.len()
             let url = "${opts.url}/api/upload/${or.id}?chunk=${idx}"
             let creq0 = http.ClientRequest.post(url).with_bearer(opts.token) catch { _ => return send_fail("invalid pairing token for Authorization header") }
             let creq = creq0.with_bytes_body(chunk)
@@ -293,19 +405,22 @@ pub fn send_file_streams(opts: SendOptions, path: str, name: str, streams: u64) 
                 return send_fail("chunk ${idx}/${manifest.chunks}: ${error_message_from(cstatus, cbody)}")
             }
             uploaded += 1
+            wire_bytes += body_len
             i += 1
         }
-        return SendResult { ok: true, id: or.id.clone(), hash: manifest.hash.clone(), size: manifest.size, chunks: manifest.chunks, uploaded_chunks: uploaded, skipped_chunks: skipped, dedup: false, message: "" }
+        return SendResult { ok: true, id: or.id.clone(), hash: manifest.hash.clone(), size: manifest.size, chunks: manifest.chunks, uploaded_chunks: uploaded, skipped_chunks: skipped, dedup: false, message: "", compression: manifest.compression.clone(), original_size: manifest.original_size, wire_bytes: wire_bytes }
     }
     let batch: u64 = std.num.min<u64>(std.num.max<u64>(width, width * 16u64), 64u64)
     let pos: u64 = 0
     while pos < missing.len() {
         let end: u64 = std.num.min<u64>(pos + batch, missing.len())
         let reqs: Vec<http.ClientRequest> = []
+        let body_lens: Vec<u64> = []
         let k: u64 = pos
         while k < end {
             let idx: u64 = missing[k]
-            let chunk = chunk_bytes(data[0..data.len()], idx)
+            let chunk = upload_body(wire[0..wire.len()], idx, chunk_mode.clone())
+            body_lens.push(chunk.len())
             let url = "${opts.url}/api/upload/${or.id}?chunk=${idx}"
             let creq0 = http.ClientRequest.post(url).with_bearer(opts.token) catch { _ => return send_fail("invalid pairing token for Authorization header") }
             reqs.push(creq0.with_bytes_body(chunk))
@@ -323,6 +438,7 @@ pub fn send_file_streams(opts: SendOptions, path: str, name: str, streams: u64) 
                         return send_fail("chunk ${idx}/${manifest.chunks}: ${error_message_from(cstatus, cbody)}")
                     }
                     uploaded += 1
+                    wire_bytes += body_lens[r]
                 },
                 .Err(_) => {
                     return send_fail("cannot reach ${opts.url} while uploading chunk ${idx}")
@@ -332,5 +448,5 @@ pub fn send_file_streams(opts: SendOptions, path: str, name: str, streams: u64) 
         }
         pos = end
     }
-    SendResult { ok: true, id: or.id.clone(), hash: manifest.hash.clone(), size: manifest.size, chunks: manifest.chunks, uploaded_chunks: uploaded, skipped_chunks: skipped, dedup: false, message: "" }
+    SendResult { ok: true, id: or.id.clone(), hash: manifest.hash.clone(), size: manifest.size, chunks: manifest.chunks, uploaded_chunks: uploaded, skipped_chunks: skipped, dedup: false, message: "", compression: manifest.compression.clone(), original_size: manifest.original_size, wire_bytes: wire_bytes }
 }

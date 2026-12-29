@@ -80,9 +80,11 @@ pub const ERR_INTERNAL: str = "internal"
 /// - `tree_root` is the BLAKE3 digest of the concatenated raw 32-byte chunk
 ///   hashes (the Merkle root over the leaves; BLAKE3 of the empty string when
 ///   `chunks == 0`).
-/// - `compression` is `"none"` in the v0.1.0 skeleton; `"zstd"` and `"jxl"`
-///   are reserved for S3 and always describe the *original* bytes via `hash`
-///   and `original_size`.
+/// - `compression` is `"none"`, `"zstd"` or `"jxl"` (see docs/PROTOCOL.md
+///   §3.7). `hash` and `original_size` always describe the *original* bytes;
+///   `size`, `chunks`, `chunk_hashes` and `tree_root` describe the bytes that
+///   are chunked on the wire (the original file for `"none"`/`"zstd"`, the
+///   JPEG XL stream for `"jxl"`).
 @derive(std.Json)
 pub struct Manifest {
     pub protocol: u64,
@@ -580,11 +582,18 @@ pub fn validate_manifest(m: Manifest) -> Option<ValidationError> {
             return .Some(ValidationError { code: ERR_INVALID_MANIFEST, message: "chunk_hashes[${i}] must be 64 lowercase hex characters" })
         }
     }
-    if m.compression != COMP_NONE {
-        return .Some(ValidationError { code: ERR_UNSUPPORTED_COMPRESSION, message: "compression '${m.compression}' is not supported by this build (only 'none')" })
+    if m.compression != COMP_NONE && m.compression != COMP_ZSTD && m.compression != COMP_JXL {
+        return .Some(ValidationError { code: ERR_UNSUPPORTED_COMPRESSION, message: "compression '${m.compression}' is not supported (expected 'none', 'zstd' or 'jxl')" })
     }
-    if m.original_size != m.size {
-        return .Some(ValidationError { code: ERR_INVALID_MANIFEST, message: "original_size must equal size when compression is none" })
+    if m.compression == COMP_JXL {
+        if m.size == 0 {
+            return .Some(ValidationError { code: ERR_INVALID_MANIFEST, message: "size must be > 0 when compression is 'jxl'" })
+        }
+        if m.original_size == 0 || m.original_size > MAX_FILE_BYTES {
+            return .Some(ValidationError { code: ERR_INVALID_MANIFEST, message: "original_size must be 1..${MAX_FILE_BYTES} when compression is 'jxl'" })
+        }
+    } else if m.original_size != m.size {
+        return .Some(ValidationError { code: ERR_INVALID_MANIFEST, message: "original_size must equal size when compression is '${m.compression}'" })
     }
     .None
 }

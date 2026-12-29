@@ -131,7 +131,7 @@ test "sse frame carries id, event and json data" {
 }
 
 test "info reports tls, fingerprint and pairing url" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, BdropApp(move tt_tls_cfg(), [], 1) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.SystemEnv, std.sys.SystemProcess, BdropApp(move tt_tls_cfg(), [], 1) } {
         let r = http.call(.Get, "/api/info")
         assert r.status == 200
         let t = tt_body_text(r)
@@ -162,7 +162,7 @@ test "info reports tls, fingerprint and pairing url" {
 }
 
 test "download honours Range and events stream as sse" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, BdropApp(move tt_tls_cfg(), [], 1) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.SystemEnv, std.sys.SystemProcess, BdropApp(move tt_tls_cfg(), [], 1) } {
         std.sys.Fs.make_dir_all("/state/parts") catch { std.sys.IoError { .. } => () }
         std.sys.Fs.make_dir_all("/recv") catch { std.sys.IoError { .. } => () }
         let m = build_manifest("digits.txt", b"0123456789", "tester", 1)

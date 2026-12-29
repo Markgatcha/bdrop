@@ -24,7 +24,7 @@ test "transfer: missing_chunks lists unreceived chunks in order" {
 }
 
 test "transfer: store_chunk is idempotent and accepts chunks out of order" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemEnv, std.sys.SystemProcess } {
         let data = tt_pattern(CHUNK_SIZE * 2 + 1234, 7)
         let m = build_manifest("ooo.bin", data[0..data.len()], "tester", 1)
         let t = new_transfer("0123456789abcdef", m, "tok", 1, "in")
@@ -61,7 +61,7 @@ test "transfer: store_chunk is idempotent and accepts chunks out of order" {
 }
 
 test "transfer: finalize_transfer fails a corrupted part file and removes it" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemEnv, std.sys.SystemProcess } {
         let data = tt_pattern(5000, 3)
         let m = build_manifest("bad.bin", data[0..data.len()], "tester", 1)
         let t = new_transfer("0123456789abcdef", m, "tok", 1, "in")
@@ -92,5 +92,432 @@ test "transfer: unique_dest picks a free name" {
         std.sys.Fs.write("/recv/photo (1).jpg", b"x") catch { std.sys.IoError { .. } => assert false }
         assert unique_dest("/recv", "photo.jpg") == "/recv/photo (2).jpg"
         assert unique_dest("/recv", "noext") == "/recv/noext"
+    }
+}
+
+fn s3b_body_bytes(body: http.ClientBody) -> Vec<u8> {
+    match body {
+        .Empty => [],
+        .Bytes { data } => data.clone(),
+        .Text { data } => {
+            let b: [u8] = data
+            std.slice.to_vec(b)
+        },
+        .Json { data } => {
+            let b: [u8] = data
+            std.slice.to_vec(b)
+        },
+    }
+}
+
+fn s3b_body_text(body: http.ClientBody) -> str {
+    match body {
+        .Empty => "",
+        .Bytes { data } => std.text.from_utf8_slice(data[0..data.len()]) ?? "",
+        .Text { data } => data.clone(),
+        .Json { data } => data.clone(),
+    }
+}
+
+fn s3b_chunk_index(url: str) -> u64 {
+    let i: u64 = 0
+    while i + 7 < url.len() {
+        if url.byte(i) == '?' && url.byte(i + 1) == 'c' && url.byte(i + 2) == 'h' && url.byte(i + 3) == 'u' && url.byte(i + 4) == 'n' && url.byte(i + 5) == 'k' && url.byte(i + 6) == '=' {
+            let rest: str = url[i + 7..url.len()].clone()
+            let n_opt: Option<u64> = try { .Some(std.num.parse_u64(rest)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+            if n_opt is .Some(n) {
+                return n
+            }
+        }
+        i += 1
+    }
+    999999
+}
+
+fn s3b_cfg(receive_dir: str, state_dir: str) -> ServerConfig {
+    ServerConfig {
+        port: 7717,
+        host: "127.0.0.1",
+        receive_dir: receive_dir.clone(),
+        state_dir: state_dir.clone(),
+        web_dir: "/web",
+        device: "test-device",
+        auto_accept: true,
+        pairing: Pairing { pin: "123456", token: "0123456789abcdef0123456789abcdef", created_ms: 1 },
+    }
+}
+
+fn s3b_stub_server(id: str, missing: Vec<u64>) needs { http.ClientStubCtrl } {
+    let or = OfferResponse { protocol: PROTOCOL_VERSION, id: id.clone(), status: STATUS_ACCEPTED, dedup: false, received_chunks: [], missing_chunks: missing.clone(), upload_url: "/api/upload/${id}", download_url: "/api/download/${id}", download_token: "0123456789abcdef0123456789abcdef" }
+    http.ClientStubCtrl.on_json(http.Method.Post, "/api/offer", 201, or)
+    http.ClientStubCtrl.on(http.Method.Post, http.StubMatch.Prefix { prefix: "/api/upload/" }, 200, "{}")
+}
+
+fn s3b_decode_offer(req: http.ClientRequest) -> Offer {
+    let text = s3b_body_text(req.body)
+    let parsed: Option<Offer> = try { .Some(std.json.decode<Offer>(text)?) } catch { std.json.Bad { .. } => .None }
+    parsed ?? Offer { protocol: 0, manifest: build_manifest("x", b"", "", 0) }
+}
+
+fn s3b_decode_offer_response(body: [u8]) -> OfferResponse {
+    let parsed: Option<OfferResponse> = try { .Some(std.json.decode_bytes<OfferResponse>(body)?) } catch { std.json.Bad { .. } => .None }
+    parsed ?? OfferResponse { protocol: 0, id: "", status: "", dedup: false, received_chunks: [], missing_chunks: [], upload_url: "", download_url: "", download_token: "" }
+}
+
+fn s3b_decode_ack(body: [u8]) -> ChunkAck {
+    let parsed: Option<ChunkAck> = try { .Some(std.json.decode_bytes<ChunkAck>(body)?) } catch { std.json.Bad { .. } => .None }
+    parsed ?? ChunkAck { protocol: 0, id: "", chunk: 0, size: 0, hash: "", duplicate: false, received: 0, chunks: 0, complete: false, status: "" }
+}
+
+fn s3b_send_with(mode: str, path: str, name: str, streams: u64) -> SendResult needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Env, std.sys.Process } {
+    send_file_streams(SendOptions { url: "http://127.0.0.1:7717", token: "0123456789abcdef0123456789abcdef", sender: "tester", compression: mode.clone() }, path, name, streams)
+}
+
+test "transfer: validate_manifest accepts none, zstd and jxl with the section 3.7 rules" {
+    let data = tt_pattern(5000, 11)
+    let base = build_manifest("photo.jpg", data[0..data.len()], "tester", 1)
+    assert validate_manifest(base) is .None
+
+    let z = build_manifest("data.bin", data[0..data.len()], "tester", 1)
+    z.compression = COMP_ZSTD
+    assert validate_manifest(z) is .None
+    z.original_size = z.size + 1
+    let ez = validate_manifest(z) ?? ValidationError { code: "", message: "" }
+    assert ez.code == ERR_INVALID_MANIFEST
+
+    let jxl_bytes = tt_pattern(3000, 17)
+    let j = build_manifest("photo.jpg", jxl_bytes[0..jxl_bytes.len()], "tester", 1)
+    j.compression = COMP_JXL
+    j.hash = hash_bytes(data[0..data.len()])
+    j.original_size = data.len()
+    assert j.size == 3000 && j.original_size == 5000
+    assert validate_manifest(j) is .None
+    j.original_size = 0
+    let ej = validate_manifest(j) ?? ValidationError { code: "", message: "" }
+    assert ej.code == ERR_INVALID_MANIFEST
+
+    let jempty = build_manifest("photo.jpg", b"", "tester", 1)
+    jempty.compression = COMP_JXL
+    jempty.original_size = 5000
+    let ee = validate_manifest(jempty) ?? ValidationError { code: "", message: "" }
+    assert ee.code == ERR_INVALID_MANIFEST
+
+    let jbad = build_manifest("photo.jpg", jxl_bytes[0..jxl_bytes.len()], "tester", 1)
+    jbad.compression = COMP_JXL
+    jbad.hash = hash_bytes(data[0..data.len()])
+    jbad.original_size = data.len()
+    jbad.chunks = jbad.chunks + 1
+    let eb = validate_manifest(jbad) ?? ValidationError { code: "", message: "" }
+    assert eb.code == ERR_INVALID_MANIFEST
+
+    let u = build_manifest("data.bin", data[0..data.len()], "tester", 1)
+    u.compression = "gzip"
+    let eu = validate_manifest(u) ?? ValidationError { code: "", message: "" }
+    assert eu.code == ERR_UNSUPPORTED_COMPRESSION
+}
+
+test "transfer: zstd end-to-end send + receive round-trip via the test server" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.SystemEnv, std.sys.SystemProcess, http.Client.Stub(http.ClientStubConfig.empty()), BdropApp(move s3b_cfg("/recv", "/state"), [], 1) } {
+        std.sys.Fs.make_dir_all("/state/parts") catch { std.sys.IoError { .. } => assert false }
+        std.sys.Fs.make_dir_all("/recv") catch { std.sys.IoError { .. } => assert false }
+        std.sys.Fs.make_dir_all("/src") catch { std.sys.IoError { .. } => assert false }
+        let data = tt_pattern(CHUNK_SIZE * 2 + 1234, 7)
+        std.sys.Fs.write("/src/data.bin", data.clone()) catch { std.sys.IoError { .. } => assert false }
+        s3b_stub_server("0123456789abcdef", [0, 1, 2])
+        let token = "0123456789abcdef0123456789abcdef"
+        let res = s3b_send_with("zstd", "/src/data.bin", "data.bin", 4)
+        assert res.ok
+        assert res.compression == COMP_ZSTD
+        assert res.size == data.len() && res.original_size == data.len() && res.chunks == 3
+        assert res.uploaded_chunks == 3 && res.skipped_chunks == 0
+        assert res.wire_bytes < data.len()
+        assert res.hash == hash_bytes(data[0..data.len()])
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 4
+        let offer = s3b_decode_offer(reqs[0])
+        assert offer.manifest.compression == COMP_ZSTD
+        assert offer.manifest.size == data.len() && offer.manifest.original_size == data.len()
+        assert offer.manifest.chunks == 3
+        assert offer.manifest.hash == hash_bytes(data[0..data.len()])
+        assert verify_chunk_hashes(offer.manifest)
+        let c0 = chunk_bytes(data[0..data.len()], 0)
+        assert offer.manifest.chunk_hashes[0] == hash_bytes(c0[0..c0.len()])
+
+        let frames: Vec<Vec<u8>> = []
+        let idxs: Vec<u64> = []
+        let k: u64 = 1
+        while k < reqs.len() {
+            let idx = s3b_chunk_index(reqs[k].url.clone())
+            let frame = s3b_body_bytes(reqs[k].body.clone())
+            let orig = chunk_bytes(data[0..data.len()], idx)
+            assert frame.len() < orig.len()
+            let back = zstd_decompress(frame[0..frame.len()], orig.len()) ?? []
+            assert back.len() == orig.len()
+            assert std.slice.eq(back[0..back.len()], orig[0..orig.len()])
+            idxs.push(idx)
+            frames.push(frame)
+            k += 1
+        }
+        assert idxs.len() == 3
+
+        let r_offer = http.call_req(http.TestReq.post("/api/offer").bearer(token.clone()).body_json(std.json.encode(offer)))
+        assert r_offer.status == 201
+        let or = s3b_decode_offer_response(r_offer.body[0..r_offer.body.len()])
+        assert or.status == STATUS_ACCEPTED && or.missing_chunks.len() == 3
+
+        let u: u64 = 0
+        while u < frames.len() {
+            let idx = idxs[u]
+            let frame = frames[u]
+            let r_up = http.call_req(http.TestReq.post("/api/upload/${or.id}?chunk=${idx}").bearer(token.clone()).body_bytes(frame[0..frame.len()]))
+            assert r_up.status == 200
+            let ack = s3b_decode_ack(r_up.body[0..r_up.body.len()])
+            assert ack.size == chunk_len(data.len(), CHUNK_SIZE, idx)
+            assert ack.complete == (u == frames.len() - 1)
+            u += 1
+        }
+
+        let stored = std.sys.Fs.read("/recv/data.bin") catch { std.sys.IoError { .. } => [] }
+        assert stored.len() == data.len()
+        assert hash_bytes(stored[0..stored.len()]) == hash_bytes(data[0..data.len()])
+        assert std.slice.eq(stored[0..stored.len()], data[0..data.len()])
+
+        let r_dl = http.call_req(http.TestReq.get("/api/download/${or.id}?token=${or.download_token}"))
+        assert r_dl.status == 200
+        assert r_dl.body.len() == data.len()
+        assert hash_bytes(r_dl.body[0..r_dl.body.len()]) == hash_bytes(data[0..data.len()])
+    }
+}
+
+test "transfer: zstd receiver rejects corrupt frames and wrong decoded lengths" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/state/parts") catch { std.sys.IoError { .. } => assert false }
+        std.sys.Fs.make_dir_all("/recv") catch { std.sys.IoError { .. } => assert false }
+        let data = tt_pattern(5000, 5)
+        let m = build_manifest("z.bin", data[0..data.len()], "tester", 1)
+        m.compression = COMP_ZSTD
+        let t = new_transfer("0123456789abcdef", m, "tok", 1, "in")
+        t.part_path = part_path_for("/state", t.id)
+        t.status = STATUS_ACCEPTED
+
+        let good = zstd_compress(data[0..data.len()])
+        assert good.len() < data.len()
+        let corrupt = good.clone()
+        corrupt[0] = 0x00
+        let o1 = store_chunk(mut t, 0, corrupt[0..corrupt.len()], 2)
+        assert !o1.ok && o1.status == 422 && o1.error_code == ERR_CHUNK_HASH_MISMATCH
+        assert t.received.len() == 0
+
+        let short = zstd_compress(b"short")
+        let o2 = store_chunk(mut t, 0, short[0..short.len()], 3)
+        assert !o2.ok && o2.status == 422 && o2.error_code == ERR_CHUNK_HASH_MISMATCH
+        assert t.received.len() == 0
+
+        let o3 = store_chunk(mut t, 0, good[0..good.len()], 4)
+        assert o3.ok && o3.complete
+        let part = std.sys.Fs.read(t.part_path.clone()) catch { std.sys.IoError { .. } => [] }
+        assert part.len() == data.len()
+        assert std.slice.eq(part[0..part.len()], data[0..data.len()])
+    }
+}
+
+test "transfer: auto and jxl compression fall back to none for non-JPEG files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemEnv, std.sys.SystemProcess, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Fs.make_dir_all("/src") catch { std.sys.IoError { .. } => assert false }
+        let data = tt_pattern(9000, 3)
+        std.sys.Fs.write("/src/notes.bin", data.clone()) catch { std.sys.IoError { .. } => assert false }
+        s3b_stub_server("0123456789abcdef", [0])
+        let res_auto = s3b_send_with("auto", "/src/notes.bin", "notes.bin", 4)
+        assert res_auto.ok && res_auto.compression == COMP_NONE
+        assert res_auto.size == data.len() && res_auto.original_size == data.len()
+        assert res_auto.hash == hash_bytes(data[0..data.len()])
+        let reqs_auto = http.ClientStubCtrl.requests()
+        assert reqs_auto.len() == 2
+        let offer_auto = s3b_decode_offer(reqs_auto[0])
+        assert offer_auto.manifest.compression == COMP_NONE
+        assert offer_auto.manifest.size == data.len() && offer_auto.manifest.original_size == data.len()
+        let body_auto = s3b_body_bytes(reqs_auto[1].body.clone())
+        assert std.slice.eq(body_auto[0..body_auto.len()], data[0..data.len()])
+
+        http.ClientStubCtrl.clear_requests()
+        let res_jxl = s3b_send_with("jxl", "/src/notes.bin", "notes.bin", 4)
+        assert res_jxl.ok && res_jxl.compression == COMP_NONE
+        let reqs_jxl = http.ClientStubCtrl.requests()
+        assert reqs_jxl.len() == 2
+        let offer_jxl = s3b_decode_offer(reqs_jxl[0])
+        assert offer_jxl.manifest.compression == COMP_NONE
+        let body_jxl = s3b_body_bytes(reqs_jxl[1].body.clone())
+        assert std.slice.eq(body_jxl[0..body_jxl.len()], data[0..data.len()])
+
+        http.ClientStubCtrl.clear_requests()
+        let res_none = s3b_send_with("none", "/src/notes.bin", "notes.bin", 4)
+        assert res_none.ok && res_none.compression == COMP_NONE
+        let reqs_none = http.ClientStubCtrl.requests()
+        let offer_none = s3b_decode_offer(reqs_none[0])
+        assert offer_none.manifest.compression == COMP_NONE
+
+        http.ClientStubCtrl.clear_requests()
+        let res_bad = s3b_send_with("brotli", "/src/notes.bin", "notes.bin", 4)
+        assert !res_bad.ok
+        assert res_bad.message.contains("unknown compression mode")
+        assert http.ClientStubCtrl.requests().len() == 0
+    }
+}
+
+fn s3b_jxl_e2e() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, http.Client, http.ClientStubCtrl } {
+    let t = std.r#test.TempDir.new() catch { std.sys.IoError { .. } => { assert false; return } }
+    defer { t.close() catch { std.sys.IoError { .. } => () } }
+    let recv_dir: str = t.join("recv") ?? ""
+    let state_dir: str = t.join("state") ?? ""
+    let src_path: str = t.join("photo.jpg") ?? ""
+    std.sys.Fs.make_dir_all(recv_dir.clone()) catch { std.sys.IoError { .. } => assert false }
+    std.sys.Fs.make_dir_all(std.path.join(state_dir.clone(), "parts")) catch { std.sys.IoError { .. } => assert false }
+    let jpeg = jpeg_fixture()
+    std.sys.Fs.write(src_path.clone(), jpeg.clone()) catch { std.sys.IoError { .. } => assert false }
+    provide { BdropApp(move s3b_cfg(recv_dir.clone(), state_dir.clone()), [], 1) } {
+        s3b_stub_server("0123456789abcdef", [0])
+        let token = "0123456789abcdef0123456789abcdef"
+        let res = s3b_send_with("auto", src_path.clone(), "photo.jpg", 4)
+        assert res.ok
+        assert res.compression == COMP_JXL
+        assert res.original_size == jpeg.len()
+        assert res.size < jpeg.len()
+        assert res.chunks == 1 && res.uploaded_chunks == 1
+        assert res.wire_bytes == res.size
+        assert res.hash == hash_bytes(jpeg[0..jpeg.len()])
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        let offer = s3b_decode_offer(reqs[0])
+        assert offer.manifest.compression == COMP_JXL
+        assert offer.manifest.size == res.size && offer.manifest.original_size == jpeg.len()
+        assert offer.manifest.chunks == 1
+        assert offer.manifest.hash == hash_bytes(jpeg[0..jpeg.len()])
+        assert verify_chunk_hashes(offer.manifest)
+        let jxl_bytes = s3b_body_bytes(reqs[1].body.clone())
+        assert jxl_bytes.len() == res.size
+        assert offer.manifest.chunk_hashes[0] == hash_bytes(jxl_bytes[0..jxl_bytes.len()])
+        assert s3b_chunk_index(reqs[1].url.clone()) == 0
+
+        let r_offer = http.call_req(http.TestReq.post("/api/offer").bearer(token.clone()).body_json(std.json.encode(offer)))
+        assert r_offer.status == 201
+        let or = s3b_decode_offer_response(r_offer.body[0..r_offer.body.len()])
+        assert or.status == STATUS_ACCEPTED && or.missing_chunks.len() == 1
+        let r_up = http.call_req(http.TestReq.post("/api/upload/${or.id}?chunk=0").bearer(token.clone()).body_bytes(jxl_bytes[0..jxl_bytes.len()]))
+        assert r_up.status == 200
+        let ack = s3b_decode_ack(r_up.body[0..r_up.body.len()])
+        assert ack.complete && ack.status == STATUS_COMPLETE
+        assert ack.size == res.size
+
+        let stored = std.sys.Fs.read(std.path.join(recv_dir.clone(), "photo.jpg")) catch { std.sys.IoError { .. } => [] }
+        assert stored.len() == jpeg.len()
+        assert std.slice.eq(stored[0..stored.len()], jpeg[0..jpeg.len()])
+        assert hash_bytes(stored[0..stored.len()]) == hash_bytes(jpeg[0..jpeg.len()])
+        let part_exists = std.sys.Fs.exists(std.path.join(std.path.join(state_dir.clone(), "parts"), "${or.id}.part")) catch { std.sys.IoError { .. } => true }
+        assert !part_exists
+
+        let r_dl = http.call_req(http.TestReq.get("/api/download/${or.id}?token=${or.download_token}"))
+        assert r_dl.status == 200
+        assert r_dl.body.len() == jpeg.len()
+        assert std.slice.eq(r_dl.body[0..r_dl.body.len()], jpeg[0..jpeg.len()])
+
+        http.ClientStubCtrl.clear_requests()
+        let res_none = s3b_send_with("none", src_path.clone(), "photo.jpg", 4)
+        assert res_none.ok && res_none.compression == COMP_NONE
+        assert res_none.size == jpeg.len() && res_none.original_size == jpeg.len()
+        let reqs_none = http.ClientStubCtrl.requests()
+        assert reqs_none.len() == 2
+        let offer_none = s3b_decode_offer(reqs_none[0])
+        assert offer_none.manifest.compression == COMP_NONE
+        assert offer_none.manifest.size == jpeg.len()
+        let body_none = s3b_body_bytes(reqs_none[1].body.clone())
+        assert std.slice.eq(body_none[0..body_none.len()], jpeg[0..jpeg.len()])
+    }
+}
+
+test "transfer: jxl end-to-end send + receive round-trip is bit-exact" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        if !jxl_available() {
+            return
+        }
+        s3b_jxl_e2e()
+    }
+}
+
+fn s3b_jxl_bad_hash() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, http.Client, http.ClientStubCtrl } {
+    let t = std.r#test.TempDir.new() catch { std.sys.IoError { .. } => { assert false; return } }
+    defer { t.close() catch { std.sys.IoError { .. } => () } }
+    let recv_dir: str = t.join("recv") ?? ""
+    let state_dir: str = t.join("state") ?? ""
+    std.sys.Fs.make_dir_all(recv_dir.clone()) catch { std.sys.IoError { .. } => assert false }
+    std.sys.Fs.make_dir_all(std.path.join(state_dir.clone(), "parts")) catch { std.sys.IoError { .. } => assert false }
+    let jpeg = jpeg_fixture()
+    let jxl = jxl_encode(jpeg[0..jpeg.len()]) ?? []
+    assert jxl.len() > 0
+    let m = build_manifest("photo.jpg", jxl[0..jxl.len()], "tester", 1)
+    m.compression = COMP_JXL
+    m.original_size = jpeg.len()
+    m.hash = hash_bytes(b"not the jpeg")
+    assert validate_manifest(m) is .None
+    provide { BdropApp(move s3b_cfg(recv_dir.clone(), state_dir.clone()), [], 1) } {
+        let token = "0123456789abcdef0123456789abcdef"
+        let r_offer = http.call_req(http.TestReq.post("/api/offer").bearer(token.clone()).body_json(std.json.encode(Offer { protocol: PROTOCOL_VERSION, manifest: m.clone() })))
+        assert r_offer.status == 201
+        let or = s3b_decode_offer_response(r_offer.body[0..r_offer.body.len()])
+        let r_up = http.call_req(http.TestReq.post("/api/upload/${or.id}?chunk=0").bearer(token.clone()).body_bytes(jxl[0..jxl.len()]))
+        assert r_up.status == 422
+        let text = r_up.body_text() catch { std.Malformed { .. } => "" }
+        assert text.contains("file_hash_mismatch")
+        let r_get = http.call_req(http.TestReq.get("/api/transfers/${or.id}").bearer(token.clone()))
+        assert r_get.status == 200
+        let info_text = r_get.body_text() catch { std.Malformed { .. } => "" }
+        assert info_text.contains("\"status\":\"failed\"")
+        assert info_text.contains("\"error\":\"file_hash_mismatch\"")
+        let dest_exists = std.sys.Fs.exists(std.path.join(recv_dir.clone(), "photo.jpg")) catch { std.sys.IoError { .. } => true }
+        assert !dest_exists
+        let part_exists = std.sys.Fs.exists(std.path.join(std.path.join(state_dir.clone(), "parts"), "${or.id}.part")) catch { std.sys.IoError { .. } => true }
+        assert !part_exists
+    }
+}
+
+test "transfer: jxl finalize fails with file_hash_mismatch when the decoded JPEG does not match the manifest hash" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        if !jxl_available() {
+            return
+        }
+        s3b_jxl_bad_hash()
+    }
+}
+
+fn s3b_tiny_jpeg_fallback() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, http.Client, http.ClientStubCtrl } {
+    let t = std.r#test.TempDir.new() catch { std.sys.IoError { .. } => { assert false; return } }
+    defer { t.close() catch { std.sys.IoError { .. } => () } }
+    let src: str = t.join("tiny.jpg") ?? ""
+    let tiny = tiny_fixture()
+    std.sys.Fs.write(src.clone(), tiny.clone()) catch { std.sys.IoError { .. } => assert false }
+    s3b_stub_server("0123456789abcdef", [0])
+    let res = s3b_send_with("jxl", src.clone(), "tiny.jpg", 4)
+    assert res.ok && res.compression == COMP_NONE
+    assert res.size == tiny.len() && res.original_size == tiny.len()
+    let reqs = http.ClientStubCtrl.requests()
+    assert reqs.len() == 2
+    let offer = s3b_decode_offer(reqs[0])
+    assert offer.manifest.compression == COMP_NONE
+    assert offer.manifest.size == tiny.len()
+    let body = s3b_body_bytes(reqs[1].body.clone())
+    assert std.slice.eq(body[0..body.len()], tiny[0..tiny.len()])
+
+    http.ClientStubCtrl.clear_requests()
+    let res_auto = s3b_send_with("auto", src.clone(), "tiny.jpg", 4)
+    assert res_auto.ok && res_auto.compression == COMP_NONE
+}
+
+test "transfer: jxl mode falls back to none when the JXL would be larger than a tiny JPEG" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        if !jxl_available() {
+            return
+        }
+        s3b_tiny_jpeg_fallback()
     }
 }
